@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FPV Viewer</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 9a11 11 0 0 1 16 0M7 12.5a6.5 6.5 0 0 1 10 0M10 16a2 2 0 0 1 4 0"/><circle cx="12" cy="19.2" r="1.3" fill="currentColor"/></svg>
+    <span>FPV Viewer</span><small>analog video receiver for HackRF</small>
+  </div>
+  <div id="device-pill" class="pill">checking radio…</div>
+</header>
+
+<div id="device-alert" class="alert hidden">
+  <div><strong id="alert-title"></strong><div id="alert-detail"></div><div id="alert-hint" class="muted"></div></div>
+  <button id="btn-recheck" class="btn">Check again</button>
+</div>
+
+<main>
+  <section class="stage">
+    <div class="screen" id="screen">
+      <img id="video" alt="live video" hidden>
+      <div id="placeholder">
+        <div class="ph-title">No picture</div>
+        <div class="ph-sub">Pick a channel and press <b>Watch</b>, or <b>Scan</b> to find one.</div>
+      </div>
+      <div id="badges" class="badges"></div>
+      <div id="recind" class="recind hidden"><span class="dot"></span><span id="rectime">00:00</span></div>
+      <div id="errbar" class="errbar hidden"></div>
+    </div>
+    <div class="toolbar">
+      <button id="btn-snap" class="btn" title="Save the current picture (S)">
+        <svg viewBox="0 0 24 24" width="16" height="16"><path fill="none" stroke="currentColor" stroke-width="2" d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+        Snapshot</button>
+      <button id="btn-rec" class="btn rec" title="Start / stop recording (R)">
+        <svg viewBox="0 0 24 24" width="16" height="16"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg>
+        <span id="rec-label">Record</span></button>
+      <button id="btn-stop" class="btn" title="Stop watching">
+        <svg viewBox="0 0 24 24" width="16" height="16"><rect x="6" y="6" width="12" height="12" fill="currentColor"/></svg>
+        Stop</button>
+      <div class="meter" title="Signal level at the radio's ADC">
+        <span class="meter-label">signal</span><div class="meter-bar"><div id="meter-fill"></div></div><span id="meter-val" class="muted"></span>
+      </div>
+    </div>
+    <div class="keys muted">Keys: <kbd>S</kbd> snapshot · <kbd>R</kbd> record · <kbd>Esc</kbd> stop</div>
+  </section>
+
+  <aside>
+    <div class="card">
+      <h2>Tune</h2>
+      <label>Channel
+        <select id="sel-channel"><option value="">— pick a channel —</option></select>
+      </label>
+      <div class="row">
+        <label class="grow">Frequency (MHz)
+          <input id="in-freq" type="number" step="0.1" min="1" max="6000" placeholder="5917">
+        </label>
+        <label>Standard
+          <select id="sel-std">
+            <option value="auto">Auto</option><option value="pal">PAL</option><option value="ntsc">NTSC</option>
+          </select>
+        </label>
+      </div>
+      <button id="btn-watch" class="btn primary wide">Watch</button>
+    </div>
+
+    <div class="card">
+      <h2>Scan</h2>
+      <div class="row">
+        <label class="grow">Range <select id="sel-preset"></select></label>
+        <button id="btn-scan" class="btn primary">Scan</button>
+      </div>
+      <div id="scan-msg" class="muted small"></div>
+      <div id="scan-bar" class="progress hidden"><div id="scan-fill"></div></div>
+      <ul id="scan-results" class="results"></ul>
+    </div>
+
+    <div class="card">
+      <h2>Gain</h2>
+      <label class="check"><input id="chk-auto" type="checkbox" checked> Automatic (recommended)</label>
+      <div id="manual-gain" class="hidden">
+        <label>LNA <output id="out-lna">24</output> dB
+          <input id="rng-lna" type="range" min="0" max="40" step="8" value="24"></label>
+        <label>VGA <output id="out-vga">24</output> dB
+          <input id="rng-vga" type="range" min="0" max="62" step="2" value="24"></label>
+      </div>
+      <div id="gain-now" class="muted small"></div>
+    </div>
+
+    <div class="card">
+      <h2>Captures</h2>
+      <div id="cap-dir" class="muted small mono"></div>
+      <ul id="captures" class="captures"></ul>
+      <div id="cap-empty" class="muted small">Snapshots and recordings will appear here.</div>
+    </div>
+  </aside>
+</main>
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
