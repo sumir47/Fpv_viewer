@@ -7,6 +7,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -223,14 +224,59 @@ public class MainActivity extends Activity {
         b.setText(label);
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
-        b.setTextSize(13);
+        b.setTextSize(12);
+        b.setSingleLine(true);
         b.setBackground(roundBg(bgColor, 8, 0));
-        b.setPadding(dp(12), dp(8), dp(12), dp(8));
+        b.setPadding(dp(6), dp(8), dp(6), dp(8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp.setMargins(dp(3), 0, dp(3), 0);
         b.setLayoutParams(lp);
         return b;
+    }
+
+    private <T> ArrayAdapter<T> makeDarkAdapter(List<T> items) {
+        return new ArrayAdapter<T>(this, android.R.layout.simple_spinner_item, items) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(position, convertView, parent);
+                tv.setTextColor(Color.WHITE);
+                tv.setTextSize(13);
+                tv.setPadding(dp(6), dp(6), dp(4), dp(6));
+                return tv;
+            }
+
+            @Override
+            public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getDropDownView(position, convertView, parent);
+                tv.setTextColor(Color.WHITE);
+                tv.setBackgroundColor(Color.parseColor("#1E2430"));
+                tv.setTextSize(14);
+                tv.setPadding(dp(12), dp(10), dp(12), dp(10));
+                return tv;
+            }
+        };
+    }
+
+    private CheckBox makeCheckBox(String label, boolean checked, boolean enabled) {
+        CheckBox cb = new CheckBox(this);
+        cb.setText(label);
+        cb.setChecked(checked);
+        cb.setEnabled(enabled);
+        cb.setTextColor(enabled ? Color.WHITE : Color.parseColor("#64748B"));
+        cb.setTextSize(13);
+        int[][] states = new int[][]{
+                new int[]{-android.R.attr.state_enabled},
+                new int[]{android.R.attr.state_checked},
+                new int[]{}
+        };
+        int[] colors = new int[]{
+                Color.parseColor("#475569"),
+                Color.parseColor("#3B82F6"),
+                Color.parseColor("#94A3B8")
+        };
+        cb.setButtonTintList(new ColorStateList(states, colors));
+        return cb;
     }
 
     private TextView makeBadge(String text) {
@@ -359,10 +405,10 @@ public class MainActivity extends Activity {
         LinearLayout chRow = new LinearLayout(this);
         chRow.setOrientation(LinearLayout.HORIZONTAL);
         spBand = new Spinner(this);
-        ArrayAdapter<Channels.Band> bandAdapter = new ArrayAdapter<>(
-                this, android.R.layout.simple_spinner_dropdown_item, Channels.BANDS);
-        spBand.setAdapter(bandAdapter);
+        spBand.setAdapter(makeDarkAdapter(Channels.BANDS));
+        spBand.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
         spChannel = new Spinner(this);
+        spChannel.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
         chRow.addView(spBand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         chRow.addView(spChannel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
         tuneCard.addView(chRow);
@@ -373,6 +419,7 @@ public class MainActivity extends Activity {
         etFreq = new EditText(this);
         etFreq.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         etFreq.setTextColor(Color.WHITE);
+        etFreq.setHintTextColor(Color.parseColor("#64748B"));
         etFreq.setHint("MHz (e.g. 5806)");
         etFreq.setText(String.format(Locale.US, "%.0f", freqMhz));
         Button btnTune = new Button(this);
@@ -391,13 +438,12 @@ public class MainActivity extends Activity {
         optRow.setOrientation(LinearLayout.HORIZONTAL);
         optRow.setPadding(0, dp(6), 0, 0);
         spRate = new Spinner(this);
-        spRate.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, SAMPLE_RATE_LABELS));
+        spRate.setAdapter(makeDarkAdapter(java.util.Arrays.asList(SAMPLE_RATE_LABELS)));
+        spRate.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
         spStd = new Spinner(this);
-        spStd.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, STD_LABELS));
-        cbColour = new CheckBox(this);
-        cbColour.setText("Colour");
-        cbColour.setTextColor(Color.WHITE);
-        cbColour.setChecked(true);
+        spStd.setAdapter(makeDarkAdapter(java.util.Arrays.asList(STD_LABELS)));
+        spStd.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
+        cbColour = makeCheckBox("Colour", true, true);
         optRow.addView(spRate, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         optRow.addView(spStd, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
         optRow.addView(cbColour, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -407,30 +453,16 @@ public class MainActivity extends Activity {
         LinearLayout gainToggleRow = new LinearLayout(this);
         gainToggleRow.setOrientation(LinearLayout.HORIZONTAL);
         gainToggleRow.setPadding(0, dp(4), 0, 0);
-        cbAutoGain = new CheckBox(this);
-        cbAutoGain.setText("Auto Gain");
-        cbAutoGain.setTextColor(Color.WHITE);
-        cbAutoGain.setChecked(true);
-        cbAmp = new CheckBox(this);
-        cbAmp.setText("RF Amp (+14 dB)");
-        cbAmp.setTextColor(Color.WHITE);
-        cbAmp.setChecked(false);
+        cbAutoGain = makeCheckBox("Auto Gain", true, true);
+        cbAmp = makeCheckBox("RF Amp (+14 dB)", false, true);
         gainToggleRow.addView(cbAutoGain, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         gainToggleRow.addView(cbAmp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         tuneCard.addView(gainToggleRow);
 
         LinearLayout picRow = new LinearLayout(this);
         picRow.setOrientation(LinearLayout.HORIZONTAL);
-        cbComb = new CheckBox(this);
-        cbComb.setText("Comb Filter");
-        cbComb.setTextColor(Color.WHITE);
-        cbComb.setChecked(combEnabled);
-        cbSmooth = new CheckBox(this);
-        cbSmooth.setText("Smooth Lines");
-        cbSmooth.setTextColor(Color.WHITE);
-        cbSmooth.setChecked(smoothLinesEnabled);
-        cbComb.setEnabled(KepyurNative.AVAILABLE);
-        cbSmooth.setEnabled(KepyurNative.AVAILABLE);
+        cbComb = makeCheckBox("Comb Filter", combEnabled, KepyurNative.AVAILABLE);
+        cbSmooth = makeCheckBox("Smooth Lines", smoothLinesEnabled, KepyurNative.AVAILABLE);
         picRow.addView(cbComb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         picRow.addView(cbSmooth, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         tuneCard.addView(picRow);
@@ -495,8 +527,7 @@ public class MainActivity extends Activity {
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                 Channels.Band band = Channels.BANDS.get(pos);
                 List<Channels.Channel> chs = Channels.forBand(band.code);
-                spChannel.setAdapter(new ArrayAdapter<>(MainActivity.this,
-                        android.R.layout.simple_spinner_dropdown_item, chs));
+                spChannel.setAdapter(makeDarkAdapter(chs));
                 if (band.code.equals("R") && chs.size() >= 5) {
                     spChannel.setSelection(4); // R5 = 5806 MHz
                 }

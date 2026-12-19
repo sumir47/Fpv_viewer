@@ -9,17 +9,20 @@ import android.hardware.usb.UsbDeviceConnection;
 import android.hardware.usb.UsbEndpoint;
 import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
+import android.hardware.usb.UsbRequest;
 import android.os.Build;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * Minimal pure-Java HackRF One USB Host driver using Android's UsbManager directly.
- * Implements the standard libhackrf vendor control transfers + bulk IN streaming
- * without needing NDK, libusb, or root.
+ * Pure-Java HackRF One USB Host driver using Android's UsbManager directly.
+ * Uses an asynchronous multi-URB UsbRequest ring queue so 20 MSPS (40 MB/s)
+ * streams continuously without dropping packets between transfers.
  */
 public final class HackRfUsb {
     public static final int VID_GREAT_SCOTT = 0x1D50;
@@ -45,13 +48,16 @@ public final class HackRfUsb {
     private static final int TRANSCEIVER_MODE_RECEIVE = 1;
 
     private static final int REQ_TYPE_OUT = UsbConstants.USB_DIR_OUT
-            | UsbConstants.USB_TYPE_VENDOR | 0x00; // recipient: device
+            | UsbConstants.USB_TYPE_VENDOR | 0x00;
     private static final int REQ_TYPE_IN = UsbConstants.USB_DIR_IN
             | UsbConstants.USB_TYPE_VENDOR | 0x00;
 
     private static final int TIMEOUT_MS = 1000;
-    private static final int BULK_TIMEOUT_MS = 1000;
-    public static final int BULK_CHUNK_BYTES = 262144; // 131,072 I/Q samples per USB transfer
+    public static final int BULK_CHUNK_BYTES = 262144;
+
+    // Async URB pool: 16 x 128 KB (2 MB in-flight) on Android 9+, 32 x 16 KB on older Android
+    private static final int ASYNC_BUF_BYTES = (Build.VERSION.SDK_INT >= 28) ? 131072 : 16384;
+    private static final int ASYNC_QUEUE_DEPTH = (Build.VERSION.SDK_INT >= 28) ? 16 : 32;
 
     // MAX2837 supported baseband filter bandwidths (Hz)
     private static final int[] MAX2837_BW_HZ = {
@@ -195,6 +201,7 @@ public final class HackRfUsb {
                 case 1: boardName = "Jawbreaker"; break;
                 case 2: boardName = "HackRF One"; break;
                 case 3: boardName = "rad1o"; break;
+                case 4: boardName = "HackRF One r9"; break;
                 default: boardName = "HackRF (ID " + boardId + ")"; break;
             }
         }
@@ -207,8 +214,8 @@ public final class HackRfUsb {
         int snLen = connection.controlTransfer(REQ_TYPE_IN, REQ_BOARD_PARTID_SERIALNO_READ, 0, 0, snBuf, snBuf.length, TIMEOUT_MS);
         if (snLen == 24) {
             ByteBuffer bb = ByteBuffer.wrap(snBuf).order(ByteOrder.LITTLE_ENDIAN);
-            bb.getInt(); // part id 0
-            bb.getInt(); // part id 1
+            bb.getInt();
+            bb.getInt();
             int s0 = bb.getInt();
             int s1 = bb.getInt();
             int s2 = bb.getInt();
@@ -232,13 +239,12 @@ public final class HackRfUsb {
         ensureOpen();
         ByteBuffer bb = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
         bb.putInt(sampleRateHz);
-        bb.putInt(1); // divider = 1
+        bb.putInt(1);
         byte[] payload = bb.array();
         int res = connection.controlTransfer(REQ_TYPE_OUT, REQ_SAMPLE_RATE_SET, 0, 0, payload, 8, TIMEOUT_MS);
         if (res != 8) {
             throw new IllegalStateException("setSampleRate failed (rc=" + res + ")");
         }
-        // Match libhackrf: set anti-aliasing filter <= 75% of sample rate
         int bw = computeBasebandFilterBwRoundDown((int) (sampleRateHz * 0.75));
         setBasebandFilterBandwidth(bw);
     }
@@ -313,20 +319,104 @@ public final class HackRfUsb {
         readErrors = 0;
         measuredMsps = 0.0;
 
-        rxThread = new Thread(() -> {
-            byte[] buf = new byte[BULK_CHUNK_BYTES];
-            long winStartNs = System.nanoTime();
-            long winBytes = 0;
-            int consecutiveErrors = 0;
+        rxThread = new Thread(() -> runAsyncLoop(listener), "hackrf-usb-rx");
+        rxThread.setPriority(Thread.MAX_PRIORITY);
+        rxThread.start();
+    }
 
+    private void runAsyncLoop(final StreamListener listener) {
+        UsbDeviceConnection conn = this.connection;
+        UsbEndpoint ep = this.inEndpoint;
+        if (conn == null || ep == null) return;
+
+        List<UsbRequest> pool = new ArrayList<>(ASYNC_QUEUE_DEPTH);
+        boolean asyncOk = true;
+        try {
+            for (int i = 0; i < ASYNC_QUEUE_DEPTH; i++) {
+                UsbRequest req = new UsbRequest();
+                if (!req.initialize(conn, ep)) {
+                    asyncOk = false;
+                    break;
+                }
+                ByteBuffer buf = ByteBuffer.allocateDirect(ASYNC_BUF_BYTES);
+                req.setClientData(buf);
+                boolean queued = (Build.VERSION.SDK_INT >= 26)
+                        ? req.queue(buf)
+                        : req.queue(buf, ASYNC_BUF_BYTES);
+                if (!queued) {
+                    req.close();
+                    asyncOk = false;
+                    break;
+                }
+                pool.add(req);
+            }
+        } catch (Exception e) {
+            asyncOk = false;
+        }
+
+        if (!asyncOk || pool.isEmpty()) {
+            for (UsbRequest r : pool) {
+                try { r.cancel(); r.close(); } catch (Exception ignored) {}
+            }
+            runSyncFallbackLoop(listener);
+            return;
+        }
+
+        byte[] copyBuf = new byte[ASYNC_BUF_BYTES];
+        long winStartNs = System.nanoTime();
+        long winBytes = 0;
+        int consecutiveErrors = 0;
+
+        try {
             while (streaming) {
-                UsbDeviceConnection conn = this.connection;
-                UsbEndpoint ep = this.inEndpoint;
-                if (conn == null || ep == null) break;
-
-                int n = conn.bulkTransfer(ep, buf, buf.length, BULK_TIMEOUT_MS);
+                UsbRequest done;
+                try {
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        done = conn.requestWait(1000);
+                    } else {
+                        done = conn.requestWait();
+                    }
+                } catch (Exception e) {
+                    if (!streaming) break;
+                    readErrors++;
+                    consecutiveErrors++;
+                    if (consecutiveErrors >= 5) {
+                        listener.onError("USB requestWait failed: " + e.getMessage());
+                        break;
+                    }
+                    continue;
+                }
+                if (done == null) {
+                    if (!streaming) break;
+                    readErrors++;
+                    consecutiveErrors++;
+                    if (consecutiveErrors >= 5) {
+                        listener.onError("USB stream timed out x5. Check OTG cable or power.");
+                        break;
+                    }
+                    continue;
+                }
+                Object cd = done.getClientData();
+                if (!(cd instanceof ByteBuffer)) {
+                    continue;
+                }
+                ByteBuffer buf = (ByteBuffer) cd;
+                int n = buf.position();
                 if (n > 0) {
                     consecutiveErrors = 0;
+                    buf.flip();
+                    if (n > copyBuf.length) {
+                        copyBuf = new byte[n];
+                    }
+                    buf.get(copyBuf, 0, n);
+                    // Re-queue immediately so the kernel USB stack stays full before invoking listener!
+                    buf.clear();
+                    boolean requeued = (Build.VERSION.SDK_INT >= 26)
+                            ? done.queue(buf)
+                            : done.queue(buf, ASYNC_BUF_BYTES);
+                    if (!requeued && streaming) {
+                        readErrors++;
+                    }
                     totalBytes += n;
                     winBytes += n;
                     long now = System.nanoTime();
@@ -336,20 +426,55 @@ public final class HackRfUsb {
                         winBytes = 0;
                         winStartNs = now;
                     }
-                    listener.onSamples(buf, n);
+                    listener.onSamples(copyBuf, n);
                 } else {
-                    if (!streaming) break;
-                    readErrors++;
-                    consecutiveErrors++;
-                    if (consecutiveErrors >= 5) {
-                        listener.onError("USB bulk transfer failed (" + n + ") x5. Check OTG cable or power.");
-                        break;
+                    buf.clear();
+                    if (streaming) {
+                        if (Build.VERSION.SDK_INT >= 26) done.queue(buf);
+                        else done.queue(buf, ASYNC_BUF_BYTES);
                     }
                 }
             }
-        }, "hackrf-usb-rx");
-        rxThread.setPriority(Thread.MAX_PRIORITY);
-        rxThread.start();
+        } finally {
+            for (UsbRequest r : pool) {
+                try { r.cancel(); } catch (Exception ignored) {}
+                try { r.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private void runSyncFallbackLoop(final StreamListener listener) {
+        byte[] buf = new byte[BULK_CHUNK_BYTES];
+        long winStartNs = System.nanoTime();
+        long winBytes = 0;
+        int consecutiveErrors = 0;
+        while (streaming) {
+            UsbDeviceConnection conn = this.connection;
+            UsbEndpoint ep = this.inEndpoint;
+            if (conn == null || ep == null) break;
+            int n = conn.bulkTransfer(ep, buf, buf.length, 1000);
+            if (n > 0) {
+                consecutiveErrors = 0;
+                totalBytes += n;
+                winBytes += n;
+                long now = System.nanoTime();
+                double dt = (now - winStartNs) * 1e-9;
+                if (dt >= 0.5) {
+                    measuredMsps = (winBytes / 2.0) / dt / 1e6;
+                    winBytes = 0;
+                    winStartNs = now;
+                }
+                listener.onSamples(buf, n);
+            } else {
+                if (!streaming) break;
+                readErrors++;
+                consecutiveErrors++;
+                if (consecutiveErrors >= 5) {
+                    listener.onError("USB bulk transfer failed (" + n + ") x5. Check OTG cable or power.");
+                    break;
+                }
+            }
+        }
     }
 
     public synchronized void stopRx() {
