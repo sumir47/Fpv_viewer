@@ -6,8 +6,8 @@ import java.util.List;
 
 /**
  * Pure-Java port of fpvv/video.py optimized for Android ART/JIT.
- * Decodes raw signed 8-bit interleaved I/Q bytes (from HackRF or SimSource)
- * into PAL or NTSC colour ARGB frames.
+ * Zero per-frame heap churn for large buffers + branchless interior FIR loops +
+ * pre-mixed chroma decimation for smooth live video.
  */
 public final class AnalogVideoDecoder {
     public static final double PAL_LINE_HZ = 15625.0;
@@ -90,23 +90,54 @@ public final class AnalogVideoDecoder {
         }
     }
 
-    // Reusable buffers to avoid GC pressure on Android
+    // Reusable sample buffers (eliminates GC pauses!)
     private float[] iqRe = new float[0];
     private float[] iqIm = new float[0];
     private float[] ifRe = new float[0];
     private float[] ifIm = new float[0];
     private float[] demod = new float[0];
+    private float[] mixRe = new float[0];
+    private float[] mixIm = new float[0];
     private float[] vd = new float[0];
     private float[] vs = new float[0];
     private float[] cbRe = new float[0];
     private float[] cbIm = new float[0];
     private float[] oscRe = new float[0];
     private float[] oscIm = new float[0];
+    private int[] csBuf = new int[0];
+    private int[] fallingBuf = new int[2048];
+    private double[] edgesBuf = new double[1024];
+    private double[] errsBuf = new double[1024];
     private int cachedOscN = 0;
     private double cachedOscFs = 0;
     private double cachedOscFsc = 0;
 
-    // Cached FIR kernels
+    // Reusable line/frame buffers
+    private float[] tipBuf = new float[0];
+    private float[] porchBuf = new float[0];
+    private float[] ampBuf = new float[0];
+    private float[] lumaBuf = new float[0];
+    private float[] uLinesBuf = new float[0];
+    private float[] vLinesBuf = new float[0];
+    private float[] burstRBuf = new float[0];
+    private float[] burstIBuf = new float[0];
+    private float[] bMagBuf = new float[0];
+    private float[] nMagBuf = new float[0];
+    private float[] frameYBuf = new float[0];
+    private float[] frameUBuf = new float[0];
+    private float[] frameVBuf = new float[0];
+    private float[] smUBuf = new float[0];
+    private float[] smVBuf = new float[0];
+    private float[] sortScratch = new float[8192];
+    private float[] profileBuf = new float[512];
+    private float[] profileSort = new float[512];
+    private float[] profCand0 = new float[512];
+    private float[] profCand1 = new float[512];
+    private final List<Integer> broadList = new ArrayList<>(64);
+    private final List<Integer> groupEndsList = new ArrayList<>(16);
+    private final List<Integer> fieldStartsList = new ArrayList<>(16);
+
+    // Cached FIR kernels (trimmed for real-time mobile speed while keeping clean colour/sync)
     private double cachedFs = -1;
     private int cachedDec = 1;
     private float[] hIf = new float[0];
@@ -135,7 +166,6 @@ public final class AnalogVideoDecoder {
         return Math.abs(lineHz - NTSC_LINE_HZ) < Math.abs(lineHz - PAL_LINE_HZ) ? "NTSC" : "PAL";
     }
 
-    /** Hamming-windowed sinc low-pass FIR, odd length, normalized to DC gain = 1. */
     private static float[] designLowpass(int taps, double fs, double cutoffHz) {
         if ((taps & 1) == 0) taps++;
         float[] h = new float[taps];
@@ -160,11 +190,11 @@ public final class AnalogVideoDecoder {
         cachedFs = fs;
         cachedDec = Math.max(1, (int) Math.round(fs / TARGET_BASE_RATE));
         double fb = fs / cachedDec;
-        // Balanced tap counts for fast real-time mobile CPU performance
-        hIf = designLowpass(19, fs, Math.min(IF_CUTOFF_HZ, 0.42 * fs));
-        hVideo = designLowpass(25, fs, Math.min(VIDEO_CUTOFF_HZ, 0.45 * fb));
-        hSync = designLowpass(41, fs, SYNC_CUTOFF_HZ);
-        hChroma = designLowpass(41, fs, CHROMA_CUTOFF_HZ);
+        // Lean symmetric FIR tap counts tuned for mobile throughput + clean PAL/NTSC lock
+        hIf = designLowpass(11, fs, Math.min(IF_CUTOFF_HZ, 0.42 * fs));
+        hVideo = designLowpass(17, fs, Math.min(VIDEO_CUTOFF_HZ, 0.45 * fb));
+        hSync = designLowpass(25, fs, SYNC_CUTOFF_HZ);
+        hChroma = designLowpass(25, fs, CHROMA_CUTOFF_HZ);
     }
 
     private void ensureOsc(int n, double fs, double fsc) {
@@ -185,97 +215,96 @@ public final class AnalogVideoDecoder {
         cachedOscFsc = fsc;
     }
 
-    /** Fast symmetric FIR low-pass on real signal (same length). */
+    /** Branchless interior symmetric FIR low-pass (same length). */
     private static void filterSymmetric(float[] x, int n, float[] h, float[] out) {
         int half = h.length / 2;
-        float hCenter = h[half];
-        for (int i = 0; i < n; i++) {
-            float acc = hCenter * x[i];
-            if (i >= half && i + half < n) {
+        float hC = h[half];
+        int midEnd = n - half;
+
+        // Left edge
+        int leftEnd = Math.min(half, n);
+        for (int i = 0; i < leftEnd; i++) {
+            float acc = hC * x[i];
+            for (int k = 1; k <= half; k++) {
+                float a = (i - k >= 0) ? x[i - k] : 0f;
+                float b = (i + k < n) ? x[i + k] : 0f;
+                acc += h[half - k] * (a + b);
+            }
+            out[i] = acc;
+        }
+        // Hot interior (zero bounds checks!)
+        if (half == 5) {
+            float h1 = h[4], h2 = h[3], h3 = h[2], h4 = h[1], h5 = h[0];
+            for (int i = half; i < midEnd; i++) {
+                out[i] = hC * x[i]
+                        + h1 * (x[i - 1] + x[i + 1])
+                        + h2 * (x[i - 2] + x[i + 2])
+                        + h3 * (x[i - 3] + x[i + 3])
+                        + h4 * (x[i - 4] + x[i + 4])
+                        + h5 * (x[i - 5] + x[i + 5]);
+            }
+        } else {
+            for (int i = half; i < midEnd; i++) {
+                float acc = hC * x[i];
                 for (int k = 1; k <= half; k++) {
                     acc += h[half - k] * (x[i - k] + x[i + k]);
                 }
-            } else {
-                for (int k = 1; k <= half; k++) {
-                    float a = (i - k >= 0) ? x[i - k] : 0f;
-                    float b = (i + k < n) ? x[i + k] : 0f;
-                    acc += h[half - k] * (a + b);
-                }
+                out[i] = acc;
+            }
+        }
+        // Right edge
+        for (int i = Math.max(leftEnd, midEnd); i < n; i++) {
+            float acc = hC * x[i];
+            for (int k = 1; k <= half; k++) {
+                float a = (i - k >= 0) ? x[i - k] : 0f;
+                float b = (i + k < n) ? x[i + k] : 0f;
+                acc += h[half - k] * (a + b);
             }
             out[i] = acc;
         }
     }
 
-    /** Fast symmetric FIR low-pass + decimation by `dec` (evaluates only kept outputs!). */
+    /** Branchless interior symmetric FIR low-pass + decimation by `dec`. */
     private static int filterSymmetricDecimate(float[] x, int n, float[] h, int dec, float[] out) {
         int half = h.length / 2;
-        float hCenter = h[half];
+        float hC = h[half];
         int outLen = (n + dec - 1) / dec;
-        for (int o = 0; o < outLen; o++) {
+        int oMidStart = (half + dec - 1) / dec;
+        int oMidEnd = Math.max(oMidStart, (n - 1 - half) / dec + 1);
+        if (oMidEnd > outLen) oMidEnd = outLen;
+
+        for (int o = 0; o < oMidStart && o < outLen; o++) {
             int i = o * dec;
-            float acc = hCenter * x[i];
-            if (i >= half && i + half < n) {
-                for (int k = 1; k <= half; k++) {
-                    acc += h[half - k] * (x[i - k] + x[i + k]);
-                }
-            } else {
-                for (int k = 1; k <= half; k++) {
-                    float a = (i - k >= 0) ? x[i - k] : 0f;
-                    float b = (i + k < n) ? x[i + k] : 0f;
-                    acc += h[half - k] * (a + b);
-                }
+            float acc = hC * x[i];
+            for (int k = 1; k <= half; k++) {
+                float a = (i - k >= 0) ? x[i - k] : 0f;
+                float b = (i + k < n) ? x[i + k] : 0f;
+                acc += h[half - k] * (a + b);
+            }
+            out[o] = acc;
+        }
+        for (int o = oMidStart; o < oMidEnd; o++) {
+            int i = o * dec;
+            float acc = hC * x[i];
+            for (int k = 1; k <= half; k++) {
+                acc += h[half - k] * (x[i - k] + x[i + k]);
+            }
+            out[o] = acc;
+        }
+        for (int o = oMidEnd; o < outLen; o++) {
+            int i = o * dec;
+            float acc = hC * x[i];
+            for (int k = 1; k <= half; k++) {
+                float a = (i - k >= 0) ? x[i - k] : 0f;
+                float b = (i + k < n) ? x[i + k] : 0f;
+                acc += h[half - k] * (a + b);
             }
             out[o] = acc;
         }
         return outLen;
     }
 
-    /** Fast symmetric FIR low-pass + decimation for complex chroma baseband mixing. */
-    private static int filterChromaDecimate(float[] base, float[] refRe, float[] refIm,
-                                            int n, float[] h, int dec,
-                                            float[] outRe, float[] outIm) {
-        int half = h.length / 2;
-        float hCenter = h[half];
-        int outLen = (n + dec - 1) / dec;
-        for (int o = 0; o < outLen; o++) {
-            int i = o * dec;
-            float b0 = base[i];
-            float accR = hCenter * b0 * refRe[i];
-            float accI = hCenter * b0 * refIm[i];
-            if (i >= half && i + half < n) {
-                for (int k = 1; k <= half; k++) {
-                    float hk = h[half - k];
-                    int il = i - k;
-                    int ir = i + k;
-                    float bl = base[il];
-                    float br = base[ir];
-                    accR += hk * (bl * refRe[il] + br * refRe[ir]);
-                    accI += hk * (bl * refIm[il] + br * refIm[ir]);
-                }
-            } else {
-                for (int k = 1; k <= half; k++) {
-                    float hk = h[half - k];
-                    int il = i - k;
-                    int ir = i + k;
-                    if (il >= 0) {
-                        float bl = base[il];
-                        accR += hk * bl * refRe[il];
-                        accI += hk * bl * refIm[il];
-                    }
-                    if (ir < n) {
-                        float br = base[ir];
-                        accR += hk * br * refRe[ir];
-                        accI += hk * br * refIm[ir];
-                    }
-                }
-            }
-            outRe[o] = accR;
-            outIm[o] = accI;
-        }
-        return outLen;
-    }
-
-    /** Accurate-enough fast atan2 (~0.005 rad max error, much faster than Math.atan2). */
+    /** Branchless fast atan2 approximation (~0.005 rad error). */
     private static float fastAtan2(float y, float x) {
         float absY = Math.abs(y) + 1e-12f;
         float angle;
@@ -289,7 +318,6 @@ public final class AnalogVideoDecoder {
         return y < 0f ? -angle : angle;
     }
 
-    /** Estimate carrier frequency offset (Hz) using averaged Welch PSD via 1024-pt FFT. */
     public double estimateOffsetHz(float[] re, float[] im, int n, double fs, double maxOffsetHz) {
         if (n < AFC_FFT_SIZE) return 0.0;
         Arrays.fill(psd, 0f);
@@ -326,36 +354,47 @@ public final class AnalogVideoDecoder {
         return den > 0.0 ? num / den : 0.0;
     }
 
-    /** Approximate median using partial copy + sort (or sampling for very large arrays). */
-    private static float approxMedian(float[] x, int n) {
+    private float approxMedian(float[] x, int n) {
         if (n <= 0) return 0f;
-        int step = Math.max(1, n / 4096);
-        int m = (n + step - 1) / step;
-        float[] tmp = new float[m];
+        int step = Math.max(1, n / 2048);
         int k = 0;
-        for (int i = 0; i < n && k < m; i += step) {
-            tmp[k++] = x[i];
+        for (int i = 0; i < n && k < sortScratch.length; i += step) {
+            sortScratch[k++] = x[i];
         }
-        Arrays.sort(tmp, 0, k);
-        return tmp[k / 2];
+        Arrays.sort(sortScratch, 0, k);
+        return sortScratch[k / 2];
     }
 
-    private static double percentile(float[] x, int n, double p) {
+    private double percentile(float[] x, int n, double p) {
         if (n <= 0) return 0.0;
-        int step = Math.max(1, n / 8192);
-        int m = (n + step - 1) / step;
-        float[] tmp = new float[m];
+        int step = Math.max(1, n / 4096);
         int k = 0;
-        for (int i = 0; i < n && k < m; i += step) {
-            tmp[k++] = x[i];
+        for (int i = 0; i < n && k < sortScratch.length; i += step) {
+            sortScratch[k++] = x[i];
         }
-        Arrays.sort(tmp, 0, k);
+        Arrays.sort(sortScratch, 0, k);
         int idx = (int) Math.round((k - 1) * p / 100.0);
         idx = Math.max(0, Math.min(k - 1, idx));
-        return tmp[idx];
+        return sortScratch[idx];
     }
 
-    /** Decode raw interleaved signed 8-bit I/Q bytes. */
+    private void ensureLineBuffers(int nLines, int pixels) {
+        if (tipBuf.length < nLines) {
+            tipBuf = new float[nLines];
+            porchBuf = new float[nLines];
+            ampBuf = new float[nLines];
+            burstRBuf = new float[nLines];
+            burstIBuf = new float[nLines];
+            bMagBuf = new float[nLines];
+            nMagBuf = new float[nLines];
+        }
+        if (lumaBuf.length < pixels) {
+            lumaBuf = new float[pixels];
+            uLinesBuf = new float[pixels];
+            vLinesBuf = new float[pixels];
+        }
+    }
+
     public Result decode(byte[] rawIq, int byteLen, double sampleRate, String standard,
                          boolean colour, Double forcedOffsetHz, Double smoothLo, Double smoothHi) {
         long t0 = System.nanoTime();
@@ -372,40 +411,38 @@ public final class AnalogVideoDecoder {
             ifRe = new float[n];
             ifIm = new float[n];
             demod = new float[n];
+            mixRe = new float[n];
+            mixIm = new float[n];
         }
 
-        // Convert int8 I/Q -> float32 + compute mean (DC spike), RMS, clip fraction
-        double sumR = 0.0, sumI = 0.0;
-        double sumPow = 0.0;
+        // Convert int8 I/Q -> float32 + compute DC mean, RMS, clip fraction
+        long sumR = 0, sumI = 0, sumPow = 0;
         int clips = 0;
         for (int i = 0; i < n; i++) {
             int bi = rawIq[i * 2];
             int bq = rawIq[i * 2 + 1];
-            float r = bi;
-            float im = bq;
-            iqRe[i] = r;
-            iqIm[i] = im;
-            sumR += r;
-            sumI += im;
-            sumPow += r * r + im * im;
+            iqRe[i] = bi;
+            iqIm[i] = bq;
+            sumR += bi;
+            sumI += bq;
+            sumPow += bi * bi + bq * bq;
             if (bi >= 126 || bi <= -126 || bq >= 126 || bq <= -126) {
                 clips++;
             }
         }
-        float meanR = (float) (sumR / n);
-        float meanI = (float) (sumI / n);
+        float meanR = (float) ((double) sumR / n);
+        float meanI = (float) ((double) sumI / n);
         for (int i = 0; i < n; i++) {
             iqRe[i] -= meanR;
             iqIm[i] -= meanI;
         }
-        double rms = Math.sqrt(sumPow / (2.0 * n));
+        double rms = Math.sqrt((double) sumPow / (2.0 * n));
         double clipFrac = (double) clips / n;
 
         double offsetHz = (forcedOffsetHz != null)
                 ? forcedOffsetHz
                 : estimateOffsetHz(iqRe, iqIm, n, sampleRate, 5.0e6);
 
-        // Apply AFC frequency shift if significant (> 50 kHz)
         if (Math.abs(offsetHz) > 50_000.0) {
             double w = -2.0 * Math.PI * offsetHz / sampleRate;
             float cStep = (float) Math.cos(w);
@@ -432,15 +469,17 @@ public final class AnalogVideoDecoder {
         filterSymmetric(iqRe, n, hIf, ifRe);
         filterSymmetric(iqIm, n, hIf, ifIm);
 
-        // FM discriminator: angle(x[n] * conj(x[n-1])) * fs / (2*pi)
+        // FM discriminator
         int dmLen = n - 1;
         float scaleHz = (float) (sampleRate / (2.0 * Math.PI));
+        float r0 = ifRe[0], i0 = ifIm[0];
         for (int i = 0; i < dmLen; i++) {
-            float r0 = ifRe[i], i0 = ifIm[i];
             float r1 = ifRe[i + 1], i1 = ifIm[i + 1];
             float pr = r1 * r0 + i1 * i0;
             float pi = i1 * r0 - r1 * i0;
             demod[i] = fastAtan2(pi, pr) * scaleHz;
+            r0 = r1;
+            i0 = i1;
         }
         float dMed = approxMedian(demod, dmLen);
         for (int i = 0; i < dmLen; i++) {
@@ -455,6 +494,7 @@ public final class AnalogVideoDecoder {
             vs = new float[bLenMax];
             cbRe = new float[bLenMax];
             cbIm = new float[bLenMax];
+            csBuf = new int[bLenMax + 1];
         }
 
         int bLen = filterSymmetricDecimate(demod, dmLen, hVideo, dec, vd);
@@ -466,7 +506,14 @@ public final class AnalogVideoDecoder {
             double fsc = "PAL".equals(std) ? PAL_FSC_HZ : NTSC_FSC_HZ;
             if (fsc < 0.48 * sampleRate) {
                 ensureOsc(dmLen, sampleRate, fsc);
-                filterChromaDecimate(demod, oscRe, oscIm, dmLen, hChroma, dec, cbRe, cbIm);
+                // Pre-mix once per sample instead of multiplying inside every FIR tap!
+                for (int i = 0; i < dmLen; i++) {
+                    float d = demod[i];
+                    mixRe[i] = d * oscRe[i];
+                    mixIm[i] = d * oscIm[i];
+                }
+                filterSymmetricDecimate(mixRe, dmLen, hChroma, dec, cbRe);
+                filterSymmetricDecimate(mixIm, dmLen, hChroma, dec, cbIm);
                 hasChroma = true;
             }
         }
@@ -480,11 +527,18 @@ public final class AnalogVideoDecoder {
         int pixels = frameW * frameH;
         if (argbBuf.length != pixels) {
             argbBuf = new int[pixels];
+            frameYBuf = new float[pixels];
+            frameUBuf = new float[pixels];
+            frameVBuf = new float[pixels];
+            smUBuf = new float[pixels];
+            smVBuf = new float[pixels];
         }
 
         // Folded line profile & sync finder
-        float[] profile = foldProfile(vs, bLen, period, FOLD_LINES);
-        SyncInfo sync = findSync(profile);
+        int pn = (int) Math.round(period);
+        ensureProfileBuffers(pn);
+        foldProfile(vs, bLen, period, FOLD_LINES, profileBuf, pn);
+        SyncInfo sync = findSync(profileBuf, pn);
         if (sync == null) {
             fallbackFrame(vd, bLen, period, frameW, frameH, argbBuf);
             long ms = (System.nanoTime() - t0) / 1_000_000L;
@@ -492,8 +546,7 @@ public final class AnalogVideoDecoder {
                     0, 1, 0, offsetHz, 0, rms, clipFrac, 0, 1, 0, (int) (bLen / period), ms);
         }
 
-        float sign = sync.sign;
-        if (sign < 0f) {
+        if (sync.sign < 0f) {
             for (int i = 0; i < bLen; i++) {
                 vs[i] = -vs[i];
                 vd[i] = -vd[i];
@@ -508,8 +561,8 @@ public final class AnalogVideoDecoder {
         float mid = 0.5f * (sync.tip + sync.blank);
 
         // Flywheel line PLL
-        TrackInfo tr = trackLines(vs, bLen, period, sync.edge, mid);
-        int nLines = tr.edges.length;
+        TrackResult tr = trackLines(vs, bLen, period, sync.edge, mid);
+        int nLines = tr.nEdges;
         if (nLines < 8) {
             fallbackFrame(vd, bLen, period, frameW, frameH, argbBuf);
             long ms = (System.nanoTime() - t0) / 1_000_000L;
@@ -519,19 +572,16 @@ public final class AnalogVideoDecoder {
         boolean locked = tr.lockFraction > 0.6 && tr.jitter < MAX_SYNC_JITTER;
         double measuredLineHz = fb / tr.pEst;
 
-        // Per-line sync tip, back porch, and active luma
-        float[] tipLevels = new float[nLines];
-        float[] porchLevels = new float[nLines];
-        float[] ampArr = new float[nLines];
+        ensureLineBuffers(nLines, nLines * frameW);
         for (int l = 0; l < nLines; l++) {
-            double e = tr.edges[l];
+            double e = edgesBuf[l];
             float tAvg = sampleMean(vd, bLen, e, TIP_A, TIP_B, 6, period);
             float pAvg = sampleMean(vd, bLen, e, PORCH_A, PORCH_B, 8, period);
-            tipLevels[l] = tAvg;
-            porchLevels[l] = pAvg;
-            ampArr[l] = pAvg - tAvg;
+            tipBuf[l] = tAvg;
+            porchBuf[l] = pAvg;
+            ampBuf[l] = pAvg - tAvg;
         }
-        float syncAmp = approxMedian(ampArr, nLines);
+        float syncAmp = approxMedian(ampBuf, nLines);
         if (syncAmp <= 0f) {
             fallbackFrame(vd, bLen, period, frameW, frameH, argbBuf);
             long ms = (System.nanoTime() - t0) / 1_000_000L;
@@ -540,180 +590,173 @@ public final class AnalogVideoDecoder {
                     0, 1, 0, nLines, ms);
         }
 
-        float[] luma = new float[nLines * frameW];
         double activeStep = (ACTIVE_B - ACTIVE_A) / Math.max(1, frameW - 1);
         float invAmp = 1.0f / syncAmp;
         for (int l = 0; l < nLines; l++) {
-            double e = tr.edges[l];
-            float porch = porchLevels[l];
+            double e = edgesBuf[l];
+            float porch = porchBuf[l];
             int rowOff = l * frameW;
+            double base = e + ACTIVE_A * period;
+            double stepP = activeStep * period;
             for (int x = 0; x < frameW; x++) {
-                double pos = e + (ACTIVE_A + x * activeStep) * period;
-                luma[rowOff + x] = (interp(vd, bLen, pos) - porch) * invAmp;
+                lumaBuf[rowOff + x] = (interp(vd, bLen, base + x * stepP) - porch) * invAmp;
             }
         }
 
-        // Burst-locked chroma decode
         boolean colourOk = false;
         double burstRatio = 0.0;
-        float[] uLines = null;
-        float[] vLines = null;
         if (hasChroma) {
             double ba = "PAL".equals(std) ? 0.095 : 0.090;
             double bb = 0.118;
-            float[] burstR = new float[nLines];
-            float[] burstI = new float[nLines];
-            float[] bMagArr = new float[nLines];
-            float[] nMagArr = new float[nLines];
             for (int l = 0; l < nLines; l++) {
-                double e = tr.edges[l];
+                double e = edgesBuf[l];
                 float br = sampleMean(cbRe, bLen, e, ba, bb, 8, period);
                 float bi = sampleMean(cbIm, bLen, e, ba, bb, 8, period);
                 float nr = sampleMean(cbRe, bLen, e, TIP_A, TIP_B, 8, period);
                 float ni = sampleMean(cbIm, bLen, e, TIP_A, TIP_B, 8, period);
-                burstR[l] = br;
-                burstI[l] = bi;
-                bMagArr[l] = (float) Math.hypot(br, bi);
-                nMagArr[l] = (float) Math.hypot(nr, ni);
+                burstRBuf[l] = br;
+                burstIBuf[l] = bi;
+                bMagBuf[l] = (float) Math.sqrt(br * br + bi * bi);
+                nMagBuf[l] = (float) Math.sqrt(nr * nr + ni * ni);
             }
-            float bMag = approxMedian(bMagArr, nLines);
-            float nMag = approxMedian(nMagArr, nLines) + 1e-9f;
+            float bMag = approxMedian(bMagBuf, nLines);
+            float nMag = approxMedian(nMagBuf, nLines) + 1e-9f;
             burstRatio = bMag / nMag;
             colourOk = burstRatio >= COLOUR_KILL_RATIO;
             if (colourOk) {
-                uLines = new float[nLines * frameW];
-                vLines = new float[nLines * frameW];
                 boolean isPal = "PAL".equals(std);
                 float kSat = (float) (BURST_PEAK_WHITE * 2.5 / bMag);
                 int halfW = BURST_AVG_LINES / 2;
+                double stepP = activeStep * period;
                 for (int l = 0; l < nLines; l++) {
                     float sr = 0f, si = 0f;
                     int loL = Math.max(0, l - halfW);
                     int hiL = Math.min(nLines - 1, l + halfW - 1);
                     for (int j = loL; j <= hiL; j++) {
-                        sr += burstR[j];
-                        si += burstI[j];
+                        sr += burstRBuf[j];
+                        si += burstIBuf[j];
                     }
                     double refAng = Math.atan2(si, sr);
                     float rotR = (float) Math.cos(-refAng);
                     float rotI = (float) Math.sin(-refAng);
                     float sgn;
                     if (isPal) {
-                        float bRotIm = burstR[l] * rotI + burstI[l] * rotR;
+                        float bRotIm = burstRBuf[l] * rotI + burstIBuf[l] * rotR;
                         sgn = bRotIm >= 0f ? 1.0f : -1.0f;
                     } else {
                         sgn = -1.0f;
                     }
-                    double e = tr.edges[l];
+                    double base = edgesBuf[l] + ACTIVE_A * period;
                     int rowOff = l * frameW;
                     for (int x = 0; x < frameW; x++) {
-                        double pos = e + (ACTIVE_A + x * activeStep) * period;
+                        double pos = base + x * stepP;
                         float cr = interp(cbRe, bLen, pos);
                         float ci = interp(cbIm, bLen, pos);
                         float zR = cr * rotR - ci * rotI;
                         float zI = cr * rotI + ci * rotR;
-                        uLines[rowOff + x] = -zR * kSat;
-                        vLines[rowOff + x] = sgn * zI * kSat;
+                        uLinesBuf[rowOff + x] = -zR * kSat;
+                        vLinesBuf[rowOff + x] = sgn * zI * kSat;
                     }
                 }
             }
         }
 
-        // Vertical sync: broad pulse groups
-        int[] cs = new int[bLen + 1];
+        // Vertical sync broad pulses
+        csBuf[0] = 0;
         for (int i = 0; i < bLen; i++) {
-            cs[i + 1] = cs[i] + (vs[i] < mid ? 1 : 0);
+            csBuf[i + 1] = csBuf[i] + (vs[i] < mid ? 1 : 0);
         }
-        List<Integer> broad = new ArrayList<>();
+        broadList.clear();
         for (int l = 0; l < nLines; l++) {
-            int a = Math.max(0, Math.min(bLen - 1, (int) tr.edges[l]));
-            int b = Math.max(0, Math.min(bLen, (int) (tr.edges[l] + period)));
-            double cov = (double) (cs[b] - cs[a]) / Math.max(1, b - a);
+            int a = Math.max(0, Math.min(bLen - 1, (int) edgesBuf[l]));
+            int b = Math.max(0, Math.min(bLen, (int) (edgesBuf[l] + period)));
+            double cov = (double) (csBuf[b] - csBuf[a]) / Math.max(1, b - a);
             if (cov > BROAD_PULSE_COVERAGE) {
-                broad.add(l);
+                broadList.add(l);
             }
         }
-        List<Integer> groupEnds = new ArrayList<>();
-        if (!broad.isEmpty()) {
+        groupEndsList.clear();
+        int bSize = broadList.size();
+        if (bSize > 0) {
             int s = 0;
-            for (int i = 1; i <= broad.size(); i++) {
-                if (i == broad.size() || broad.get(i) - broad.get(i - 1) > 1) {
-                    int firstL = broad.get(s);
-                    int lastL = broad.get(i - 1);
+            for (int i = 1; i <= bSize; i++) {
+                if (i == bSize || broadList.get(i) - broadList.get(i - 1) > 1) {
+                    int firstL = broadList.get(s);
+                    int lastL = broadList.get(i - 1);
                     if (lastL - firstL >= 1) {
-                        groupEnds.add(lastL);
+                        groupEndsList.add(lastL);
                     }
                     s = i;
                 }
             }
         }
 
-        List<Integer> fieldStarts = new ArrayList<>();
+        fieldStartsList.clear();
         if (locked) {
-            for (int i = 0; i < groupEnds.size(); i++) {
-                int g = groupEnds.get(i);
+            int gSize = groupEndsList.size();
+            for (int i = 0; i < gSize; i++) {
+                int g = groupEndsList.get(i);
                 int first = g + 1 + vbiSkip;
                 if (first + frameH <= nLines) {
-                    if (i + 1 < groupEnds.size()) {
-                        int gNext = groupEnds.get(i + 1);
+                    if (i + 1 < gSize) {
+                        int gNext = groupEndsList.get(i + 1);
                         if (gNext - first >= frameH * 0.9 || gNext - g > frameH) {
-                            fieldStarts.add(first);
+                            fieldStartsList.add(first);
                         }
                     } else {
-                        fieldStarts.add(first);
+                        fieldStartsList.add(first);
                     }
                 }
             }
         }
 
-        boolean vsyncFound = !fieldStarts.isEmpty();
-        float[] frameY = new float[pixels];
-        float[] frameU = colourOk ? new float[pixels] : null;
-        float[] frameV = colourOk ? new float[pixels] : null;
+        boolean vsyncFound = !fieldStartsList.isEmpty();
+        float[] frameY = frameYBuf;
+        float[] frameU = frameUBuf;
+        float[] frameV = frameVBuf;
+        Arrays.fill(frameY, 0f);
+        if (colourOk) {
+            Arrays.fill(frameU, 0f);
+            Arrays.fill(frameV, 0f);
+        }
 
         if (vsyncFound) {
-            // Take the latest aligned field (or average last 2 if available)
-            int count = Math.min(2, fieldStarts.size());
+            int count = Math.min(2, fieldStartsList.size());
             float invC = 1.0f / count;
-            for (int k = fieldStarts.size() - count; k < fieldStarts.size(); k++) {
-                int startLine = fieldStarts.get(k);
-                int srcOff = startLine * frameW;
+            for (int k = fieldStartsList.size() - count; k < fieldStartsList.size(); k++) {
+                int srcOff = fieldStartsList.get(k) * frameW;
                 for (int i = 0; i < pixels; i++) {
-                    frameY[i] += luma[srcOff + i] * invC;
+                    frameY[i] += lumaBuf[srcOff + i] * invC;
                 }
                 if (colourOk) {
                     for (int i = 0; i < pixels; i++) {
-                        frameU[i] += uLines[srcOff + i] * invC;
-                        frameV[i] += vLines[srcOff + i] * invC;
+                        frameU[i] += uLinesBuf[srcOff + i] * invC;
+                        frameV[i] += vLinesBuf[srcOff + i] * invC;
                     }
                 }
             }
-            // Vertical chroma delay-line smoothing [0.25, 0.5, 0.25]
             if (colourOk) {
-                float[] smU = new float[pixels];
-                float[] smV = new float[pixels];
                 for (int y = 0; y < frameH; y++) {
                     int ym = Math.max(0, y - 1) * frameW;
                     int y0 = y * frameW;
                     int yp = Math.min(frameH - 1, y + 1) * frameW;
                     for (int x = 0; x < frameW; x++) {
-                        smU[y0 + x] = 0.25f * frameU[ym + x] + 0.5f * frameU[y0 + x] + 0.25f * frameU[yp + x];
-                        smV[y0 + x] = 0.25f * frameV[ym + x] + 0.5f * frameV[y0 + x] + 0.25f * frameV[yp + x];
+                        smUBuf[y0 + x] = 0.25f * frameU[ym + x] + 0.5f * frameU[y0 + x] + 0.25f * frameU[yp + x];
+                        smVBuf[y0 + x] = 0.25f * frameV[ym + x] + 0.5f * frameV[y0 + x] + 0.25f * frameV[yp + x];
                     }
                 }
-                frameU = smU;
-                frameV = smV;
+                frameU = smUBuf;
+                frameV = smVBuf;
             }
         } else {
-            // Rolling buffer fallback when vsync isn't found
             int start = Math.max(0, nLines - frameH);
             for (int l = start; l < nLines; l++) {
                 int dstRow = (l % frameH) * frameW;
                 int srcRow = l * frameW;
-                System.arraycopy(luma, srcRow, frameY, dstRow, frameW);
+                System.arraycopy(lumaBuf, srcRow, frameY, dstRow, frameW);
                 if (colourOk) {
-                    System.arraycopy(uLines, srcRow, frameU, dstRow, frameW);
-                    System.arraycopy(vLines, srcRow, frameV, dstRow, frameW);
+                    System.arraycopy(uLinesBuf, srcRow, frameU, dstRow, frameW);
+                    System.arraycopy(vLinesBuf, srcRow, frameV, dstRow, frameW);
                 }
             }
         }
@@ -726,30 +769,36 @@ public final class AnalogVideoDecoder {
         float invSpan = (float) (1.0 / span);
         float fLo = (float) lo;
 
-        for (int i = 0; i < pixels; i++) {
-            float yy = (frameY[i] - fLo) * invSpan;
-            float r, g, b;
-            if (colourOk) {
+        if (colourOk) {
+            for (int i = 0; i < pixels; i++) {
+                float yy = (frameY[i] - fLo) * invSpan;
                 float u = frameU[i] * invSpan;
                 float v = frameV[i] * invSpan;
-                r = yy + 1.140f * v;
-                g = yy - 0.395f * u - 0.581f * v;
-                b = yy + 2.032f * u;
-            } else {
-                r = yy;
-                g = yy;
-                b = yy;
+                int ri = clamp255(yy + 1.140f * v);
+                int gi = clamp255(yy - 0.395f * u - 0.581f * v);
+                int bi = clamp255(yy + 2.032f * u);
+                argbBuf[i] = 0xFF000000 | (ri << 16) | (gi << 8) | bi;
             }
-            int ri = clamp255(r);
-            int gi = clamp255(g);
-            int bi = clamp255(b);
-            argbBuf[i] = 0xFF000000 | (ri << 16) | (gi << 8) | bi;
+        } else {
+            for (int i = 0; i < pixels; i++) {
+                int g = clamp255((frameY[i] - fLo) * invSpan);
+                argbBuf[i] = 0xFF000000 | (g << 16) | (g << 8) | g;
+            }
         }
 
         long ms = (System.nanoTime() - t0) / 1_000_000L;
         return new Result(frameW, frameH, argbBuf, std, locked, vsyncFound, colourOk,
                 tr.lockFraction, tr.jitter, measuredLineHz, offsetHz, burstRatio, rms,
-                clipFrac, ownLo, ownHi, fieldStarts.size(), nLines, ms);
+                clipFrac, ownLo, ownHi, fieldStartsList.size(), nLines, ms);
+    }
+
+    private void ensureProfileBuffers(int pn) {
+        if (profileBuf.length < pn) {
+            profileBuf = new float[pn];
+            profileSort = new float[pn];
+            profCand0 = new float[pn];
+            profCand1 = new float[pn];
+        }
     }
 
     private static int clamp255(float v) {
@@ -776,10 +825,10 @@ public final class AnalogVideoDecoder {
         return (float) (sum / count);
     }
 
-    private static float[] foldProfile(float[] vs, int n, double period, int maxLines) {
+    private static void foldProfile(float[] vs, int n, double period, int maxLines,
+                                    float[] prof, int pn) {
+        Arrays.fill(prof, 0, pn, 0f);
         int nLines = (int) Math.min(maxLines, Math.max(1, (n - 2 * period) / period));
-        int pn = (int) Math.round(period);
-        float[] prof = new float[pn];
         double dx = period / pn;
         for (int l = 0; l < nLines; l++) {
             double base = l * period;
@@ -789,7 +838,6 @@ public final class AnalogVideoDecoder {
         }
         float inv = 1.0f / nLines;
         for (int i = 0; i < pn; i++) prof[i] *= inv;
-        return prof;
     }
 
     private static final class SyncInfo {
@@ -805,9 +853,7 @@ public final class AnalogVideoDecoder {
         }
     }
 
-    private static SyncInfo findSync(float[] profile) {
-        int pn = profile.length;
-        float[] sorted = new float[pn];
+    private SyncInfo findSync(float[] profile, int pn) {
         double bestScore = -1.0;
         float bestSign = 1f;
         float[] bestP = null;
@@ -815,20 +861,20 @@ public final class AnalogVideoDecoder {
 
         for (int sIdx = 0; sIdx < 2; sIdx++) {
             float sign = (sIdx == 0) ? 1f : -1f;
-            float[] p = new float[pn];
+            float[] p = (sIdx == 0) ? profCand0 : profCand1;
             int tipIdx = 0;
             float tipVal = Float.MAX_VALUE;
             for (int i = 0; i < pn; i++) {
                 float v = profile[i] * sign;
                 p[i] = v;
-                sorted[i] = v;
+                profileSort[i] = v;
                 if (v < tipVal) {
                     tipVal = v;
                     tipIdx = i;
                 }
             }
-            Arrays.sort(sorted);
-            float med = sorted[pn / 2];
+            Arrays.sort(profileSort, 0, pn);
+            float med = profileSort[pn / 2];
             float amp = med - tipVal;
             float half = med - 0.5f * amp;
             int width = 0;
@@ -875,38 +921,38 @@ public final class AnalogVideoDecoder {
         return new SyncInfo(bestSign, edge, tip, blank);
     }
 
-    private static final class TrackInfo {
-        final double[] edges;
+    private static final class TrackResult {
+        final int nEdges;
         final double lockFraction;
         final double pEst;
         final double jitter;
-        TrackInfo(double[] edges, double lockFraction, double pEst, double jitter) {
-            this.edges = edges;
+        TrackResult(int nEdges, double lockFraction, double pEst, double jitter) {
+            this.nEdges = nEdges;
             this.lockFraction = lockFraction;
             this.pEst = pEst;
             this.jitter = jitter;
         }
     }
 
-    private static TrackInfo trackLines(float[] vs, int n, double period, double edge0, float mid) {
-        // Collect falling edge indices
-        int[] falling = new int[Math.max(64, n / 32)];
+    private TrackResult trackLines(float[] vs, int n, double period, double edge0, float mid) {
         int fCount = 0;
         boolean prevBelow = vs[0] < mid;
         for (int i = 1; i < n; i++) {
             boolean curBelow = vs[i] < mid;
             if (curBelow && !prevBelow) {
-                if (fCount == falling.length) {
-                    falling = Arrays.copyOf(falling, falling.length * 2);
+                if (fCount == fallingBuf.length) {
+                    fallingBuf = Arrays.copyOf(fallingBuf, fallingBuf.length * 2);
                 }
-                falling[fCount++] = i;
+                fallingBuf[fCount++] = i;
             }
             prevBelow = curBelow;
         }
 
         int estLines = (int) (n / period) + 16;
-        double[] edges = new double[estLines];
-        double[] errs = new double[estLines];
+        if (edgesBuf.length < estLines) {
+            edgesBuf = new double[estLines];
+            errsBuf = new double[estLines];
+        }
         int nEdges = 0, nFound = 0, nErrs = 0;
         double e = edge0;
         double pEst = period;
@@ -915,15 +961,15 @@ public final class AnalogVideoDecoder {
         double win = Math.max(3.0, 0.07 * period);
 
         while (e + 1.1 * period < n - 2 && nEdges < estLines) {
-            int lo = lowerBound(falling, fCount, e - win);
-            int hi = lowerBound(falling, fCount, e + win);
+            int lo = lowerBound(fallingBuf, fCount, e - win);
+            int hi = lowerBound(fallingBuf, fCount, e + win);
             boolean hasPos = false;
             double pos = 0.0;
             if (hi > lo) {
-                int bestJ = falling[lo];
+                int bestJ = fallingBuf[lo];
                 double bestD = Math.abs(bestJ - e);
                 for (int k = lo + 1; k < hi; k++) {
-                    int cand = falling[k];
+                    int cand = fallingBuf[k];
                     double d = Math.abs(cand - e);
                     if (d < bestD) {
                         bestD = d;
@@ -937,13 +983,13 @@ public final class AnalogVideoDecoder {
             }
             if (hasPos) {
                 double err = pos - e;
-                errs[nErrs++] = err;
+                errsBuf[nErrs++] = err;
                 e = e + PLL_ALPHA * err;
                 pEst = Math.max(pMin, Math.min(pMax, pEst + PLL_BETA * err));
-                edges[nEdges++] = e;
+                edgesBuf[nEdges++] = e;
                 nFound++;
             } else {
-                edges[nEdges++] = e;
+                edgesBuf[nEdges++] = e;
             }
             e += pEst;
         }
@@ -953,17 +999,17 @@ public final class AnalogVideoDecoder {
             int start = nErrs / 4;
             int cnt = nErrs - start;
             double sum = 0.0;
-            for (int i = start; i < nErrs; i++) sum += errs[i];
+            for (int i = start; i < nErrs; i++) sum += errsBuf[i];
             double mean = sum / cnt;
             double var = 0.0;
             for (int i = start; i < nErrs; i++) {
-                double d = errs[i] - mean;
+                double d = errsBuf[i] - mean;
                 var += d * d;
             }
             jitter = Math.sqrt(var / cnt) / period;
         }
         double lockFrac = nEdges > 0 ? (double) nFound / nEdges : 0.0;
-        return new TrackInfo(Arrays.copyOf(edges, nEdges), lockFrac, pEst, jitter);
+        return new TrackResult(nEdges, lockFrac, pEst, jitter);
     }
 
     private static int lowerBound(int[] arr, int len, double target) {
@@ -976,8 +1022,8 @@ public final class AnalogVideoDecoder {
         return lo;
     }
 
-    private static void fallbackFrame(float[] vd, int bLen, double period,
-                                      int frameW, int frameH, int[] argbOut) {
+    private void fallbackFrame(float[] vd, int bLen, double period,
+                               int frameW, int frameH, int[] argbOut) {
         int nLines = (int) (bLen / period) - 1;
         Arrays.fill(argbOut, 0xFF000000);
         if (nLines < 4) return;

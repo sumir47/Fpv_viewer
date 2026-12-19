@@ -65,7 +65,6 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private HackRfUsb hackRf;
-    private final AnalogVideoDecoder decoder = new AnalogVideoDecoder();
     private volatile KepyurNative kepyurEngine = null;
     private SimSource simSource;
 
@@ -86,15 +85,20 @@ public class MainActivity extends Activity {
     private volatile int frameCycles = 0;
     private Double smoothLo = null, smoothHi = null;
 
-    // Decode pipeline (drop-oldest single-slot window so USB never stalls)
+    // Decode pipeline (zero-copy triple-buffered window swap so USB never stalls)
     private final Object windowLock = new Object();
     private byte[] captureAccum = new byte[0];
     private int capturePos = 0;
     private byte[] readyWindow = null;
     private int readyWindowLen = 0;
     private double readyWindowFs = 20_000_000.0;
+    private long windowSeq = 0;
+    private long readyWindowSeq = 0;
+    private long lastPublishedSeq = -1;
     private final AtomicBoolean workerRunning = new AtomicBoolean(false);
-    private Thread workerThread;
+    private Thread[] workerThreads = new Thread[0];
+    private Bitmap boundBitmap = null;
+    private long lastHudUpdateMs = 0;
 
     // FPS tracking
     private long fpsWinStartMs = 0;
@@ -691,13 +695,13 @@ public class MainActivity extends Activity {
 
                 ui.post(this::updateDeviceBanner);
 
-                // Accumulate ~45 ms (~2.25 PAL fields) per decode window (Java fallback)
+                // Accumulate ~42 ms (~2.1 PAL fields) per decode window (Java fallback)
                 final int windowBytes = Math.max(HackRfUsb.BULK_CHUNK_BYTES,
-                        ((int) (sr * 0.045)) * 2);
+                        ((int) (sr * 0.042)) * 2);
                 synchronized (windowLock) {
                     captureAccum = new byte[windowBytes];
                     capturePos = 0;
-                    readyWindow = null;
+                    readyWindow = new byte[windowBytes];
                     readyWindowLen = 0;
                 }
 
@@ -723,15 +727,18 @@ public class MainActivity extends Activity {
                                 capturePos += copy;
                                 off += copy;
                                 if (capturePos >= windowBytes) {
-                                    // Hand off completed window (drop old unread one so USB never blocks)
-                                    if (readyWindow == null || readyWindow.length != windowBytes) {
-                                        readyWindow = new byte[windowBytes];
+                                    // Zero-copy swap with readyWindow (drop unread old frame so USB never blocks)
+                                    byte[] tmp = readyWindow;
+                                    if (tmp == null || tmp.length != windowBytes) {
+                                        tmp = new byte[windowBytes];
                                     }
-                                    System.arraycopy(captureAccum, 0, readyWindow, 0, windowBytes);
+                                    readyWindow = captureAccum;
+                                    captureAccum = tmp;
                                     readyWindowLen = windowBytes;
                                     readyWindowFs = sr;
+                                    readyWindowSeq = ++windowSeq;
                                     capturePos = 0;
-                                    windowLock.notifyAll();
+                                    windowLock.notify();
                                 }
                             }
                         }
@@ -795,25 +802,37 @@ public class MainActivity extends Activity {
                 }
                 return;
             }
-            int nSamples = (int) (sr * 0.045); // 45 ms = 2.25 PAL fields
-            byte[] buf = new byte[nSamples * 2];
+            int nSamples = (int) (sr * 0.042); // 42 ms = 2.1 PAL fields
+            byte[] bufA = new byte[nSamples * 2];
+            long startNs = System.nanoTime();
+            long pushed = 0;
             while ("sim".equals(mode) && workerRunning.get()) {
                 SimSource s = simSource;
                 if (s == null) break;
-                s.capture(buf, nSamples, 3.0);
+                s.capture(bufA, nSamples, 3.0);
                 synchronized (windowLock) {
-                    if (readyWindow == null || readyWindow.length != buf.length) {
-                        readyWindow = new byte[buf.length];
+                    byte[] tmp = readyWindow;
+                    if (tmp == null || tmp.length != bufA.length) {
+                        tmp = new byte[bufA.length];
                     }
-                    System.arraycopy(buf, 0, readyWindow, 0, buf.length);
-                    readyWindowLen = buf.length;
+                    readyWindow = bufA;
+                    bufA = tmp;
+                    readyWindowLen = readyWindow.length;
                     readyWindowFs = sr;
-                    windowLock.notifyAll();
+                    readyWindowSeq = ++windowSeq;
+                    windowLock.notify();
                 }
-                try {
-                    Thread.sleep(20);
-                } catch (InterruptedException e) {
-                    break;
+                pushed += nSamples;
+                // Pace gently to ~25 fps max so simulator doesn't starve decoder CPU
+                double targetS = (double) pushed / sr;
+                double elapsedS = (System.nanoTime() - startNs) * 1e-9;
+                long sleepMs = Math.round((targetS - elapsedS) * 1000.0);
+                if (sleepMs > 2) {
+                    try {
+                        Thread.sleep(Math.min(sleepMs, 15));
+                    } catch (InterruptedException e) {
+                        break;
+                    }
                 }
             }
         }, "sim-source");
@@ -826,12 +845,14 @@ public class MainActivity extends Activity {
         synchronized (windowLock) {
             windowLock.notifyAll();
         }
-        if (workerThread != null) {
-            try {
-                workerThread.join(1000);
-            } catch (InterruptedException ignored) {}
-            workerThread = null;
+        for (Thread t : workerThreads) {
+            if (t != null) {
+                try {
+                    t.join(1000);
+                } catch (InterruptedException ignored) {}
+            }
         }
+        workerThreads = new Thread[0];
         stopNativeEngine();
         new Thread(() -> {
             hackRf.close();
@@ -846,6 +867,11 @@ public class MainActivity extends Activity {
         smoothLo = null;
         smoothHi = null;
         frameCycles = 0;
+        windowSeq = 0;
+        readyWindowSeq = 0;
+        lastPublishedSeq = -1;
+        boundBitmap = null;
+        lastHudUpdateMs = 0;
         fpsWinStartMs = System.currentTimeMillis();
         fpsFrames = 0;
         currentFps = 0.0;
@@ -910,7 +936,7 @@ public class MainActivity extends Activity {
     // --------------------------------------------------------- Native kepyur poller
     private void startNativePollWorker() {
         workerRunning.set(true);
-        workerThread = new Thread(() -> {
+        Thread t = new Thread(() -> {
             java.nio.ByteBuffer rgbaBuf = java.nio.ByteBuffer.allocateDirect(720 * 576 * 4);
             int[] meta = new int[12];
             int lastFrameSeq = -1;
@@ -966,130 +992,172 @@ public class MainActivity extends Activity {
                         bmp = lastBitmap;
                     }
 
+                    final boolean updateHud = (nowMs - lastHudUpdateMs >= 200);
+                    if (updateHud) lastHudUpdateMs = nowMs;
                     final Bitmap fBmp = bmp;
                     final double fFps = currentFps;
                     final double msps = "hackrf".equals(mode) ? hackRf.measuredMsps : sampleRateHz / 1e6;
                     final long dropped = k.getDroppedSamples();
                     ui.post(() -> {
                         if ("idle".equals(mode)) return;
-                        tvOverlayHint.setVisibility(View.GONE);
-                        ivVideo.setImageBitmap(fBmp);
-                        ivVideo.invalidate();
-                        setBadge(badgeLock, locked ? "LOCK" : "ACQ", locked, !locked);
-                        setBadge(badgeVsync, String.format(Locale.US, "%.0f%%", lockPct), locked && lockPct > 60, !locked);
-                        setBadge(badgeColour, colourOk ? "COLOUR" : "GREY", colourOk, !colourOk && locked);
-                        setBadge(badgeStd, stdName, locked, false);
-                        tvTelemetry.setText(String.format(Locale.US,
-                                "FPS: %.1f | USB: %.1f MSPS | SNR: %.1f | %.2f us | Off: %+.2f MHz | RMS: %.1f | LNA %d / VGA %d | Drp: %d",
-                                fFps, msps, snr, lineUs, shiftMhz, rms, lnaGain, vgaGain, dropped));
+                        if (boundBitmap != fBmp) {
+                            tvOverlayHint.setVisibility(View.GONE);
+                            ivVideo.setImageBitmap(fBmp);
+                            boundBitmap = fBmp;
+                        } else {
+                            ivVideo.invalidate();
+                        }
+                        if (updateHud) {
+                            setBadge(badgeLock, locked ? "LOCK" : "ACQ", locked, !locked);
+                            setBadge(badgeVsync, String.format(Locale.US, "%.0f%%", lockPct), locked && lockPct > 60, !locked);
+                            setBadge(badgeColour, colourOk ? "COLOUR" : "GREY", colourOk, !colourOk && locked);
+                            setBadge(badgeStd, stdName, locked, false);
+                            tvTelemetry.setText(String.format(Locale.US,
+                                    "FPS: %.1f | USB: %.1f MSPS | SNR: %.1f | %.2f us | Off: %+.2f MHz | RMS: %.1f | LNA %d / VGA %d | Drp: %d",
+                                    fFps, msps, snr, lineUs, shiftMhz, rms, lnaGain, vgaGain, dropped));
+                        }
                     });
                 } else {
-                    try { Thread.sleep(8); } catch (InterruptedException e) { break; }
+                    try { Thread.sleep(6); } catch (InterruptedException e) { break; }
                 }
             }
         }, "kepyur-poll");
-        workerThread.start();
+        t.setPriority(Thread.NORM_PRIORITY + 1);
+        workerThreads = new Thread[]{t};
+        t.start();
     }
 
-    // --------------------------------------------------------- Decode worker
+    // --------------------------------------------------------- Parallel Java decode workers
     private void startDecodeWorker() {
         workerRunning.set(true);
-        workerThread = new Thread(() -> {
-            byte[] localBuf = new byte[0];
-            while (workerRunning.get()) {
-                int len;
-                double fs;
-                synchronized (windowLock) {
-                    while (readyWindowLen == 0 && workerRunning.get()) {
-                        try {
-                            windowLock.wait(250);
-                        } catch (InterruptedException e) {
-                            return;
+        final int nWorkers = 2;
+        workerThreads = new Thread[nWorkers];
+        for (int wi = 0; wi < nWorkers; wi++) {
+            final int id = wi;
+            Thread t = new Thread(() -> {
+                AnalogVideoDecoder localDecoder = new AnalogVideoDecoder();
+                byte[] localBuf = null;
+                while (workerRunning.get()) {
+                    int len;
+                    double fs;
+                    long mySeq;
+                    synchronized (windowLock) {
+                        while (readyWindowLen == 0 && workerRunning.get()) {
+                            try {
+                                windowLock.wait(250);
+                            } catch (InterruptedException e) {
+                                return;
+                            }
+                        }
+                        if (!workerRunning.get() || readyWindowLen == 0) continue;
+                        // Zero-copy swap of buffer reference!
+                        byte[] grabbed = readyWindow;
+                        readyWindow = (localBuf != null && localBuf.length == grabbed.length) ? localBuf : new byte[grabbed.length];
+                        localBuf = grabbed;
+                        len = readyWindowLen;
+                        fs = readyWindowFs;
+                        mySeq = readyWindowSeq;
+                        readyWindowLen = 0;
+                    }
+
+                    int cyc;
+                    boolean remeasure;
+                    Double useOff;
+                    Double sLo, sHi;
+                    String useStd;
+                    synchronized (windowLock) {
+                        cyc = frameCycles++;
+                        remeasure = (cachedOffsetHz == null) || (cyc % 40 == 0);
+                        useOff = remeasure ? null : cachedOffsetHz;
+                        sLo = smoothLo;
+                        sHi = smoothHi;
+                        useStd = (stdResolved != null) ? stdResolved : "PAL";
+                    }
+
+                    AnalogVideoDecoder.Result res = localDecoder.decode(
+                            localBuf, len, fs, useStd, colourEnabled, useOff, sLo, sHi);
+
+                    if ("Auto".equals(stdSetting) && stdResolved == null && res.locked) {
+                        String detected = AnalogVideoDecoder.standardFromLineRate(res.measuredLineHz);
+                        stdResolved = detected;
+                        if (!detected.equals(useStd)) {
+                            res = localDecoder.decode(localBuf, len, fs, detected, colourEnabled, useOff, sLo, sHi);
                         }
                     }
-                    if (!workerRunning.get() || readyWindowLen == 0) continue;
-                    len = readyWindowLen;
-                    fs = readyWindowFs;
-                    if (localBuf.length < len) {
-                        localBuf = new byte[len];
+                    synchronized (windowLock) {
+                        if (remeasure && res.locked) {
+                            cachedOffsetHz = res.offsetHz;
+                        }
+                        if (res.vsyncFound) {
+                            if (smoothLo == null) {
+                                smoothLo = res.normLo;
+                                smoothHi = res.normHi;
+                            } else {
+                                smoothLo = (1.0 - NORM_ALPHA) * smoothLo + NORM_ALPHA * res.normLo;
+                                smoothHi = (1.0 - NORM_ALPHA) * smoothHi + NORM_ALPHA * res.normHi;
+                            }
+                        }
                     }
-                    System.arraycopy(readyWindow, 0, localBuf, 0, len);
-                    readyWindowLen = 0;
-                }
-
-                boolean remeasure = (cachedOffsetHz == null) || (frameCycles % 30 == 0);
-                frameCycles++;
-                String useStd = (stdResolved != null) ? stdResolved : "PAL";
-
-                AnalogVideoDecoder.Result res = decoder.decode(
-                        localBuf, len, fs, useStd, colourEnabled,
-                        remeasure ? null : cachedOffsetHz,
-                        smoothLo, smoothHi);
-
-                if ("Auto".equals(stdSetting) && stdResolved == null && res.locked) {
-                    String detected = AnalogVideoDecoder.standardFromLineRate(res.measuredLineHz);
-                    stdResolved = detected;
-                    if (!detected.equals(useStd)) {
-                        res = decoder.decode(localBuf, len, fs, detected, colourEnabled,
-                                remeasure ? null : cachedOffsetHz, smoothLo, smoothHi);
+                    if ("hackrf".equals(mode) && autoGain) {
+                        stepAutoGain(res.rms, res.clipFraction);
                     }
-                }
-                if (remeasure && res.locked) {
-                    cachedOffsetHz = res.offsetHz;
-                }
-                if (res.vsyncFound) {
-                    if (smoothLo == null) {
-                        smoothLo = res.normLo;
-                        smoothHi = res.normHi;
-                    } else {
-                        smoothLo = (1.0 - NORM_ALPHA) * smoothLo + NORM_ALPHA * res.normLo;
-                        smoothHi = (1.0 - NORM_ALPHA) * smoothHi + NORM_ALPHA * res.normHi;
+
+                    Bitmap bmp;
+                    boolean updateHud;
+                    long nowMs;
+                    double fFps;
+                    synchronized (bmpLock) {
+                        if (mySeq <= lastPublishedSeq) {
+                            continue; // drop out-of-order older frame
+                        }
+                        lastPublishedSeq = mySeq;
+                        if (lastBitmap == null || lastBmpW != res.width || lastBmpH != res.height) {
+                            lastBitmap = Bitmap.createBitmap(res.width, res.height, Bitmap.Config.ARGB_8888);
+                            lastBmpW = res.width;
+                            lastBmpH = res.height;
+                        }
+                        lastBitmap.setPixels(res.argb, 0, res.width, 0, 0, res.width, res.height);
+                        bmp = lastBitmap;
+                        fpsFrames++;
+                        nowMs = System.currentTimeMillis();
+                        if (nowMs - fpsWinStartMs >= 1000) {
+                            currentFps = fpsFrames * 1000.0 / Math.max(1, nowMs - fpsWinStartMs);
+                            fpsFrames = 0;
+                            fpsWinStartMs = nowMs;
+                        }
+                        fFps = currentFps;
+                        updateHud = (nowMs - lastHudUpdateMs >= 200);
+                        if (updateHud) lastHudUpdateMs = nowMs;
                     }
-                }
-                if ("hackrf".equals(mode) && autoGain) {
-                    stepAutoGain(res.rms, res.clipFraction);
-                }
 
-                // Render into Bitmap
-                Bitmap bmp;
-                synchronized (bmpLock) {
-                    if (lastBitmap == null || lastBmpW != res.width || lastBmpH != res.height) {
-                        lastBitmap = Bitmap.createBitmap(res.width, res.height, Bitmap.Config.ARGB_8888);
-                        lastBmpW = res.width;
-                        lastBmpH = res.height;
-                    }
-                    lastBitmap.setPixels(res.argb, 0, res.width, 0, 0, res.width, res.height);
-                    bmp = lastBitmap;
+                    final AnalogVideoDecoder.Result fRes = res;
+                    final Bitmap fBmp = bmp;
+                    final double msps = "hackrf".equals(mode) ? hackRf.measuredMsps : fs / 1e6;
+                    ui.post(() -> {
+                        if ("idle".equals(mode)) return;
+                        if (boundBitmap != fBmp) {
+                            tvOverlayHint.setVisibility(View.GONE);
+                            ivVideo.setImageBitmap(fBmp);
+                            boundBitmap = fBmp;
+                        } else {
+                            ivVideo.invalidate();
+                        }
+                        if (updateHud) {
+                            setBadge(badgeLock, fRes.locked ? "LOCK" : "NO LOCK", fRes.locked, false);
+                            setBadge(badgeVsync, fRes.vsyncFound ? "VSYNC" : "ROLL", fRes.vsyncFound, false);
+                            setBadge(badgeColour, fRes.colourOk ? "COLOUR" : "GREY", fRes.colourOk, !fRes.colourOk && fRes.locked);
+                            setBadge(badgeStd, fRes.standard, fRes.locked, false);
+                            tvTelemetry.setText(String.format(Locale.US,
+                                    "FPS: %.1f | Dec: %d ms | USB: %.1f MSPS | RMS: %.1f | Off: %+.2f MHz | LNA %d / VGA %d",
+                                    fFps, fRes.decodeMs, msps, fRes.rms, fRes.offsetHz / 1e6, lnaGain, vgaGain));
+                        }
+                    });
                 }
-
-                fpsFrames++;
-                long nowMs = System.currentTimeMillis();
-                if (nowMs - fpsWinStartMs >= 1000) {
-                    currentFps = fpsFrames * 1000.0 / Math.max(1, nowMs - fpsWinStartMs);
-                    fpsFrames = 0;
-                    fpsWinStartMs = nowMs;
-                }
-
-                final AnalogVideoDecoder.Result fRes = res;
-                final Bitmap fBmp = bmp;
-                final double fFps = currentFps;
-                final double msps = "hackrf".equals(mode) ? hackRf.measuredMsps : fs / 1e6;
-                ui.post(() -> {
-                    if ("idle".equals(mode)) return;
-                    tvOverlayHint.setVisibility(View.GONE);
-                    ivVideo.setImageBitmap(fBmp);
-                    ivVideo.invalidate();
-                    setBadge(badgeLock, fRes.locked ? "LOCK" : "NO LOCK", fRes.locked, false);
-                    setBadge(badgeVsync, fRes.vsyncFound ? "VSYNC" : "ROLL", fRes.vsyncFound, false);
-                    setBadge(badgeColour, fRes.colourOk ? "COLOUR" : "GREY", fRes.colourOk, !fRes.colourOk && fRes.locked);
-                    setBadge(badgeStd, fRes.standard, fRes.locked, false);
-                    tvTelemetry.setText(String.format(Locale.US,
-                            "FPS: %.1f | Dec: %d ms | USB: %.1f MSPS | RMS: %.1f | Off: %+.2f MHz | LNA %d / VGA %d",
-                            fFps, fRes.decodeMs, msps, fRes.rms, fRes.offsetHz / 1e6, lnaGain, vgaGain));
-                });
-            }
-        }, "fpv-decoder");
-        workerThread.start();
+            }, "fpv-decoder-" + id);
+            t.setPriority(Thread.NORM_PRIORITY + 1);
+            workerThreads[id] = t;
+            t.start();
+        }
     }
 
     private void setRunningUi(boolean running) {

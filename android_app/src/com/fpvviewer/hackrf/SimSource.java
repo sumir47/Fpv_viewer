@@ -1,11 +1,8 @@
 package com.fpvviewer.hackrf;
 
-import java.util.Random;
-
 /**
- * Simulated FM-modulated PAL composite video transmitter, ported from fpvv/sim.py.
- * Feeds realistic signed 8-bit I/Q bytes directly into AnalogVideoDecoder so the
- * APK can be tested end-to-end even before a HackRF is attached.
+ * Fast simulated FM-modulated PAL composite video transmitter (ported from fpvv/sim.py).
+ * Uses precomputed trig LUTs + fast PRNG so Test Sim runs at full smooth speed on phones.
  */
 public final class SimSource {
     private static final double PAL_LINE_HZ = 15625.0;
@@ -13,6 +10,19 @@ public final class SimSource {
     private static final int LINES_PER_FIELD = 312;
     private static final int FIRST_PICTURE_LINE = 23;
     private static final int PICTURE_LINES = 288;
+
+    private static final int LUT_SIZE = 4096;
+    private static final int LUT_MASK = LUT_SIZE - 1;
+    private static final float[] SIN_LUT = new float[LUT_SIZE];
+    private static final float[] COS_LUT = new float[LUT_SIZE];
+
+    static {
+        for (int i = 0; i < LUT_SIZE; i++) {
+            double ang = 2.0 * Math.PI * i / LUT_SIZE;
+            SIN_LUT[i] = (float) Math.sin(ang);
+            COS_LUT[i] = (float) Math.cos(ang);
+        }
+    }
 
     private static final float[][] BARS_RGB = {
             {0.75f, 0.75f, 0.75f}, {0.75f, 0.75f, 0.0f},
@@ -25,12 +35,11 @@ public final class SimSource {
     private final double deviationHz;
     private final double carrierOffsetHz;
     private final int samplesPerLine;
-    private final Random rng = new Random(1);
+    private int rngState = 0x12345678;
 
     private long sampleIndex = 0;
-    private double phase = 0.0;
+    private double phaseLut = 0.0;
 
-    // Precomputed line-level templates
     private final float[] tNorm;
     private final float[] tVs;
     private final boolean[] isBurst;
@@ -83,38 +92,52 @@ public final class SimSource {
         }
     }
 
-    /** Fill `outBytes` with `numSamples` interleaved int8 I/Q samples (length >= numSamples * 2). */
+    /** Fast triangular-ish zero-mean noise (much faster than Random.nextGaussian). */
+    private float fastNoise(float std) {
+        int x = rngState;
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        rngState = x;
+        int a = (x & 0xFFFF) - 32768;
+        int b = ((x >>> 16) & 0xFFFF) - 32768;
+        return (a + b) * (std / 26755.0f);
+    }
+
     public void capture(byte[] outBytes, int numSamples, double noiseStd) {
         int W = samplesPerLine;
-        double wSub = 2.0 * Math.PI * FSC / fs;
-        double invSqrt2 = 1.0 / Math.sqrt(2.0);
-        double fmScale = 2.0 * Math.PI * deviationHz / fs;
-        double offStep = 2.0 * Math.PI * carrierOffsetHz / fs;
-        double twoPi = 2.0 * Math.PI;
-        double amp = 55.0; // clean ~39 ADC counts RMS without clipping
+        double subStepLut = LUT_SIZE * FSC / fs;
+        double subLut = (sampleIndex * subStepLut) % LUT_SIZE;
+        float invSqrt2 = 0.70710678f;
+        float fmScaleLut = (float) (LUT_SIZE * deviationHz / fs);
+        float offStepLut = (float) (LUT_SIZE * carrierOffsetHz / fs);
+        float amp = 55.0f;
+        float nStd = (float) noiseStd;
 
+        long idx = sampleIndex;
+        long line = idx / W;
+        int col = (int) (idx - line * W);
+        int fl = (int) (line % LINES_PER_FIELD);
+        int fno = (int) (line / LINES_PER_FIELD);
+        float vSign = ((line & 1L) == 0L) ? 1.0f : -1.0f;
+        boolean isVs = (fl < 3);
+        int py = fl - FIRST_PICTURE_LINE;
+        boolean inPic = (py >= 0 && py < PICTURE_LINES);
+        float boxX = (float) ((fno * 0.04) % 0.85);
+        float boxEnd = boxX + 0.14f;
+        boolean boxY = (py >= 210 && py < 268);
+
+        double phLut = this.phaseLut;
         for (int i = 0; i < numSamples; i++) {
-            long idx = sampleIndex++;
-            long line = idx / W;
-            int col = (int) (idx - line * W);
-            int fl = (int) (line % LINES_PER_FIELD);
-            int fno = (int) (line / LINES_PER_FIELD);
-            float vSign = ((line & 1L) == 0L) ? 1.0f : -1.0f;
-
-            boolean isVs = (fl < 3);
             float comp;
             if (isVs) {
                 comp = tVs[col];
             } else {
                 comp = tNorm[col];
                 if (isBurst[col]) {
-                    double ang = (wSub * idx) % twoPi;
-                    double bs = Math.sin(ang);
-                    double bc = Math.cos(ang);
-                    comp += (float) (0.15 * (-bs + vSign * bc) * invSqrt2);
-                } else if (isActive[col] && fl >= FIRST_PICTURE_LINE
-                        && fl < FIRST_PICTURE_LINE + PICTURE_LINES) {
-                    int py = fl - FIRST_PICTURE_LINE;
+                    int li = ((int) subLut) & LUT_MASK;
+                    comp += 0.15f * (-SIN_LUT[li] + vSign * COS_LUT[li]) * invSqrt2;
+                } else if (inPic && isActive[col]) {
                     float y, u = 0f, v = 0f;
                     if (py < 180) {
                         y = barY[col];
@@ -125,36 +148,54 @@ public final class SimSource {
                     } else {
                         y = 0.12f;
                     }
-                    // Moving bright box near bottom so motion is clearly visible
-                    float boxX = (float) ((fno * 0.04) % 0.85);
-                    if (py >= 210 && py < 268 && xNorm[col] >= boxX && xNorm[col] < boxX + 0.14f) {
+                    if (boxY && xNorm[col] >= boxX && xNorm[col] < boxEnd) {
                         y = 0.92f;
                         u = -0.15f;
                         v = 0.35f;
                     }
                     if (u != 0f || v != 0f) {
-                        double ang = (wSub * idx) % twoPi;
-                        double bs = Math.sin(ang);
-                        double bc = Math.cos(ang);
-                        comp += y + (float) (u * bs + vSign * v * bc);
+                        int li = ((int) subLut) & LUT_MASK;
+                        comp += y + u * SIN_LUT[li] + vSign * v * COS_LUT[li];
                     } else {
                         comp += y;
                     }
                 }
             }
 
-            phase += offStep + fmScale * (comp - 0.15);
-            if (phase > Math.PI) phase -= twoPi;
-            else if (phase < -Math.PI) phase += twoPi;
-
-            double si = amp * Math.cos(phase);
-            double sq = amp * Math.sin(phase);
-            if (noiseStd > 0.0) {
-                si += rng.nextGaussian() * noiseStd;
-                sq += rng.nextGaussian() * noiseStd;
+            phLut += offStepLut + fmScaleLut * (comp - 0.15f);
+            int pIdx = ((int) phLut) & LUT_MASK;
+            float si = amp * COS_LUT[pIdx];
+            float sq = amp * SIN_LUT[pIdx];
+            if (nStd > 0f) {
+                si += fastNoise(nStd);
+                sq += fastNoise(nStd);
             }
-            outBytes[i * 2] = (byte) Math.max(-127, Math.min(127, (int) Math.round(si)));
-            outBytes[i * 2 + 1] = (byte) Math.max(-127, Math.min(127, (int) Math.round(sq)));
+            int ii = (int) si;
+            int iq = (int) sq;
+            if (ii > 127) ii = 127; else if (ii < -127) ii = -127;
+            if (iq > 127) iq = 127; else if (iq < -127) iq = -127;
+            outBytes[i * 2] = (byte) ii;
+            outBytes[i * 2 + 1] = (byte) iq;
+
+            subLut += subStepLut;
+            if (subLut >= LUT_SIZE) subLut -= LUT_SIZE;
+            if (++col == W) {
+                col = 0;
+                line++;
+                vSign = -vSign;
+                if (++fl == LINES_PER_FIELD) {
+                    fl = 0;
+                    fno++;
+                    boxX = (float) ((fno * 0.04) % 0.85);
+                    boxEnd = boxX + 0.14f;
+                }
+                isVs = (fl < 3);
+                py = fl - FIRST_PICTURE_LINE;
+                inPic = (py >= 0 && py < PICTURE_LINES);
+                boxY = (py >= 210 && py < 268);
+            }
         }
+        this.sampleIndex = idx + numSamples;
+        this.phaseLut = phLut - Math.floor(phLut / LUT_SIZE) * LUT_SIZE;
     }
 }
