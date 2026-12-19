@@ -17,3 +17,12 @@ captures/
 Thumbs.db
 .vscode/
 .idea/
+
+# Android build outputs & local keys
+android_app/build/
+android_app/build_ndk/
+android_app/native/third_party/
+android_app/debug.keystore
+*.idsig
+fpv-viewer-test.apk
+fpv-hackrf-kepyur.apk

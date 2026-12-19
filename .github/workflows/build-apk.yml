@@ -1,0 +1,53 @@
+name: Build HackRF FPV APK (kepyur)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "android_app/**"
+      - ".github/workflows/build-apk.yml"
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK Platform, Build-Tools, NDK & CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;26.1.10909125" \
+            "cmake;3.22.1"
+
+      - name: Build signed APK with kepyur C++20 native decoder
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/26.1.10909125
+          BUILD_TOOLS_VER: "34.0.0"
+          PLATFORM_VER: "34"
+          NDK_VER: "26.1.10909125"
+        run: |
+          chmod +x android_app/build_ndk.sh android_app/native/fetch-kepyur.sh
+          bash android_app/build_ndk.sh
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fpv-hackrf-kepyur-apk
+          path: fpv-hackrf-kepyur.apk
+          retention-days: 30
