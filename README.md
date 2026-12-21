@@ -17,6 +17,20 @@ nothing is uploaded anywhere.
 
 ---
 
+## Android App (Decode Analog FPV Video on Your Phone)
+
+I have also built a standalone **Android APK** (`android_app/`) that decodes **live analog FPV video** directly on an Android phone using a **HackRF One connected over USB OTG** (no root and no external `libhackrf` binary required):
+
+- **Direct USB OTG HackRF driver** — async multi-URB streaming at up to 20 MSPS
+- **Live PAL / NTSC analog video decoding** — supports both a built-in pure-Java decoder and a native C++20 `kepyur` decoder (built automatically via GitHub Actions / Codespaces)
+- **Channel & frequency tuning** — named FPV bands (`R`, `A`, `B`, `E`, `F`, `L`, plus multi-band presets on `field-hardened`) and manual MHz tuning
+- **Built-in FM simulator** — test live PAL colour-bar decoding on your phone without hardware
+- **Snapshots, H.264 DVR, Band Scanner & Fieldwatch Drone Radar** (available on the `field-hardened` v2.0 branch)
+
+See [`android_app/README.md`](android_app/README.md) for build instructions, or download the APK built automatically in [GitHub Actions](https://github.com/sumir47/Fpv_viewer/actions).
+
+---
+
 ## What you need
 
 | | |
