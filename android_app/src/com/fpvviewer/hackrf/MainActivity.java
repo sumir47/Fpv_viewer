@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -18,6 +19,11 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
@@ -26,6 +32,8 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.InputType;
@@ -73,6 +81,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class MainActivity extends Activity {
     private static final String PREFS = "fpv_hackrf_v2";
+    private static final int REQ_RADAR_PERMS = 2047;
     private static final int[] SAMPLE_RATES = {20_000_000, 16_000_000, 10_000_000};
     private static final String[] SAMPLE_RATE_LABELS = {"20 MSPS", "16 MSPS", "10 MSPS"};
     private static final String[] STD_LABELS = {"Auto", "PAL", "NTSC"};
@@ -87,6 +96,12 @@ public class MainActivity extends Activity {
     private SessionLogger sessionLogger;
     private VideoRecorder recorder;
     private BandScanner activeScanner;
+    private DroneTracker droneTracker;
+    private BleDroneScanner bleScanner;
+    private WifiDroneScanner wifiScanner;
+    private LocationManager locationManager;
+    private volatile boolean radarEnabled = false;
+    private volatile boolean radarMute = true;
     private volatile KepyurNative kepyurEngine = null;
     private SimSource simSource;
 
@@ -152,7 +167,7 @@ public class MainActivity extends Activity {
     // UI widgets
     private ScrollView rootScroll;
     private LinearLayout rootLayout;
-    private LinearLayout headerSection, controlsSection, scanSection, logSection;
+    private LinearLayout headerSection, controlsSection, radarSection, scanSection, logSection;
     private FrameLayout videoBox;
     private TextView tvTitle, tvDeviceStatus, tvEmconStatus, tvPowerStatus;
     private ImageView ivVideo;
@@ -160,6 +175,10 @@ public class MainActivity extends Activity {
     private TextView badgeLock, badgeVsync, badgeColour, badgeStd, badgeRec;
     private TextView tvTelemetry;
     private RssiGraphView rssiGraph;
+    private TextView tvRadarStatus, tvRadarAlert;
+    private LinearLayout radarListBox;
+    private Button btnRadarToggle;
+    private CheckBox cbRadarMute;
     private TextView tvScanStatus;
     private LinearLayout scanResultsBox;
     private TextView tvLog;
@@ -183,6 +202,18 @@ public class MainActivity extends Activity {
         } else {
             scheduleReconnect();
         }
+    };
+
+    private final LocationListener gpsListener = new LocationListener() {
+        @Override public void onLocationChanged(Location loc) {
+            if (loc != null && droneTracker != null) {
+                droneTracker.setPhoneLocation(loc.getLatitude(), loc.getLongitude());
+                refreshRadarUi();
+            }
+        }
+        @Override public void onStatusChanged(String p, int s, Bundle b) {}
+        @Override public void onProviderEnabled(String p) {}
+        @Override public void onProviderDisabled(String p) {}
     };
 
     private final Runnable healthRunnable = new Runnable() {
@@ -240,6 +271,9 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         sessionLogger = new SessionLogger(this);
         hackRf = new HackRfUsb(this);
+        File detLog = new File(sessionLogger.getLogFile().getParentFile(), "drone_detections.jsonl");
+        droneTracker = new DroneTracker(detLog);
+        initDroneScanners();
         loadPrefs();
         recorder = new VideoRecorder(this, privateCaptureStore);
         buildUi();
@@ -261,6 +295,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         ui.removeCallbacks(reconnectRunnable);
         ui.removeCallbacks(healthRunnable);
+        stopDroneRadar();
         userWantsHackRf = false;
         stopAll();
         FpvForegroundService.stop(this);
@@ -662,6 +697,73 @@ public class MainActivity extends Activity {
         controlsSection.addView(vgaRow);
         rootLayout.addView(controlsSection);
 
+        // Unified Drone Radar card (BLE/Wi-Fi Remote ID + Signatures + HackRF RF)
+        radarSection = new LinearLayout(this);
+        radarSection.setOrientation(LinearLayout.VERTICAL);
+        radarSection.setBackground(roundBg(Color.parseColor("#161B24"), 8, Color.parseColor("#263042")));
+        radarSection.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams rdlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rdlp.setMargins(0, dp(8), 0, 0);
+        radarSection.setLayoutParams(rdlp);
+
+        LinearLayout radarHdr = new LinearLayout(this);
+        radarHdr.setOrientation(LinearLayout.HORIZONTAL);
+        radarHdr.setGravity(Gravity.CENTER_VERTICAL);
+        btnRadarToggle = new Button(this);
+        btnRadarToggle.setText("Drone Radar: OFF");
+        btnRadarToggle.setAllCaps(false);
+        btnRadarToggle.setTextColor(Color.WHITE);
+        btnRadarToggle.setTextSize(12);
+        btnRadarToggle.setBackground(roundBg(Color.parseColor("#334155"), 6, 0));
+        btnRadarToggle.setPadding(dp(10), dp(6), dp(10), dp(6));
+        cbRadarMute = makeCheckBox("Silent", radarMute, true);
+        Button btnClearRadar = new Button(this);
+        btnClearRadar.setText("Clear");
+        btnClearRadar.setAllCaps(false);
+        btnClearRadar.setTextColor(Color.WHITE);
+        btnClearRadar.setTextSize(11.5f);
+        btnClearRadar.setBackground(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
+        btnClearRadar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        radarHdr.addView(btnRadarToggle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        radarHdr.addView(cbRadarMute, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams clbp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clbp.setMarginStart(dp(4));
+        radarHdr.addView(btnClearRadar, clbp);
+        radarSection.addView(radarHdr);
+
+        tvRadarAlert = new TextView(this);
+        tvRadarAlert.setVisibility(View.GONE);
+        tvRadarAlert.setTextColor(Color.WHITE);
+        tvRadarAlert.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvRadarAlert.setTextSize(11.5f);
+        tvRadarAlert.setBackground(roundBg(Color.parseColor("#991B1B"), 6, Color.parseColor("#EF4444")));
+        tvRadarAlert.setPadding(dp(8), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.setMargins(0, dp(6), 0, 0);
+        radarSection.addView(tvRadarAlert, alp);
+
+        tvRadarStatus = new TextView(this);
+        tvRadarStatus.setText("Drone Radar OFF (strict HackRF-only EMCON). Tap ON for BLE/Wi-Fi Remote ID + Signatures.");
+        tvRadarStatus.setTextColor(Color.parseColor("#94A3B8"));
+        tvRadarStatus.setTextSize(11f);
+        tvRadarStatus.setPadding(0, dp(4), 0, dp(4));
+        radarSection.addView(tvRadarStatus);
+
+        radarListBox = new LinearLayout(this);
+        radarListBox.setOrientation(LinearLayout.VERTICAL);
+        radarSection.addView(radarListBox);
+        rootLayout.addView(radarSection);
+
+        btnRadarToggle.setOnClickListener(v -> toggleDroneRadar());
+        cbRadarMute.setOnCheckedChangeListener((b, checked) -> radarMute = checked);
+        btnClearRadar.setOnClickListener(v -> {
+            droneTracker.clear();
+            tvRadarAlert.setVisibility(View.GONE);
+            refreshRadarUi();
+        });
+
         // Band Scanner card
         scanSection = new LinearLayout(this);
         scanSection.setOrientation(LinearLayout.VERTICAL);
@@ -916,6 +1018,7 @@ public class MainActivity extends Activity {
         tvTelemetry.setBackground(roundBg(card, 6, border));
         tvTelemetry.setTextColor(nightMode ? Color.parseColor("#FCA5A5") : Color.parseColor("#CBD5E1"));
         controlsSection.setBackground(roundBg(card, 8, border));
+        radarSection.setBackground(roundBg(card, 8, border));
         scanSection.setBackground(roundBg(card, 8, border));
         rssiGraph.setNightMode(nightMode);
         btnNight.setText(nightMode ? "DAY" : "NVG");
@@ -926,6 +1029,7 @@ public class MainActivity extends Activity {
         int vis = fullscreen ? View.GONE : View.VISIBLE;
         headerSection.setVisibility(vis);
         controlsSection.setVisibility(vis);
+        radarSection.setVisibility(vis);
         scanSection.setVisibility(vis);
         logSection.setVisibility(vis);
         LinearLayout.LayoutParams vlp = (LinearLayout.LayoutParams) videoBox.getLayoutParams();
@@ -1016,6 +1120,10 @@ public class MainActivity extends Activity {
                     File extPic = getExternalFilesDir(Environment.DIRECTORY_PICTURES);
                     if (extPic != null) deleted += deleteTree(new File(extPic, "FPVViewer"));
                     sessionLogger.clear();
+                    File detLog = new File(sessionLogger.getLogFile().getParentFile(), "drone_detections.jsonl");
+                    if (detLog.exists()) detLog.delete();
+                    droneTracker.clear();
+                    refreshRadarUi();
                     logBuf.setLength(0);
                     tvLog.setText("");
                     toast("Wiped " + deleted + " file(s) & logs");
@@ -1034,6 +1142,247 @@ public class MainActivity extends Activity {
             }
         }
         return n;
+    }
+
+    // --------------------------------------------------------- Unified Drone Radar
+    private void initDroneScanners() {
+        bleScanner = new BleDroneScanner(this, new BleDroneScanner.Listener() {
+            @Override
+            public void onRemoteId(String mac, String name, int rssi, OpenDroneIdParser.Decoded dec) {
+                List<DroneTracker.AlertEvent> evs = droneTracker.onRemoteId(
+                        true, mac, name, 2400.0, rssi, dec, System.currentTimeMillis());
+                ui.post(() -> {
+                    refreshRadarUi();
+                    handleDroneAlerts(evs);
+                });
+            }
+
+            @Override
+            public void onSignature(String mac, String name, String maker, int rssi) {
+                List<DroneTracker.AlertEvent> evs = droneTracker.onSignature(
+                        true, mac, name, maker, 2400.0, rssi, System.currentTimeMillis());
+                ui.post(() -> {
+                    refreshRadarUi();
+                    handleDroneAlerts(evs);
+                });
+            }
+
+            @Override
+            public void onStatus(String msg) {
+                log("[BLE Radar] " + msg);
+            }
+        });
+
+        wifiScanner = new WifiDroneScanner(this, new WifiDroneScanner.Listener() {
+            @Override
+            public void onRemoteId(String bssid, String ssid, int freqMhz, int rssi, OpenDroneIdParser.Decoded dec) {
+                List<DroneTracker.AlertEvent> evs = droneTracker.onRemoteId(
+                        false, bssid, ssid, freqMhz, rssi, dec, System.currentTimeMillis());
+                ui.post(() -> {
+                    refreshRadarUi();
+                    handleDroneAlerts(evs);
+                });
+            }
+
+            @Override
+            public void onSignature(String bssid, String ssid, String maker, int freqMhz, int rssi) {
+                List<DroneTracker.AlertEvent> evs = droneTracker.onSignature(
+                        false, bssid, ssid, maker, freqMhz, rssi, System.currentTimeMillis());
+                ui.post(() -> {
+                    refreshRadarUi();
+                    handleDroneAlerts(evs);
+                });
+            }
+
+            @Override
+            public void onStatus(String msg) {
+                log("[WiFi Radar] " + msg);
+            }
+        });
+    }
+
+    private void toggleDroneRadar() {
+        if (radarEnabled) {
+            stopDroneRadar();
+            return;
+        }
+        java.util.ArrayList<String> needed = new java.util.ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission("android.permission.BLUETOOTH_SCAN") != PackageManager.PERMISSION_GRANTED) {
+                needed.add("android.permission.BLUETOOTH_SCAN");
+            }
+        }
+        if (checkSelfPermission("android.permission.ACCESS_FINE_LOCATION") != PackageManager.PERMISSION_GRANTED) {
+            needed.add("android.permission.ACCESS_FINE_LOCATION");
+        }
+        if (!needed.isEmpty() && Build.VERSION.SDK_INT >= 23) {
+            requestPermissions(needed.toArray(new String[0]), REQ_RADAR_PERMS);
+            return;
+        }
+        startDroneRadarInternal();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RADAR_PERMS) {
+            startDroneRadarInternal();
+        }
+    }
+
+    private void startDroneRadarInternal() {
+        radarEnabled = true;
+        boolean bleOk = bleScanner.start();
+        boolean wifiOk = wifiScanner.start();
+        // Optional passive GPS-only fix (never network location) for distance/bearing
+        try {
+            locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+            if (locationManager != null && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                Location last = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                if (last != null) droneTracker.setPhoneLocation(last.getLatitude(), last.getLongitude());
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 5000L, 5f, gpsListener);
+            }
+        } catch (SecurityException ignored) {} catch (Exception ignored) {}
+
+        btnRadarToggle.setText("Drone Radar: ON");
+        btnRadarToggle.setBackground(roundBg(Color.parseColor("#047857"), 6, 0));
+        String activeStr = (bleOk ? "BLE " : "") + (wifiOk ? "WiFi " : "") + "+ HackRF";
+        tvRadarStatus.setText("Scanning: " + activeStr.trim() + "  (Remote ID 0xFFFA / FA:0B:BC + OUI/SSID)");
+        log("Drone Radar ENABLED (" + activeStr.trim() + ")");
+        refreshRadarUi();
+    }
+
+    private void stopDroneRadar() {
+        radarEnabled = false;
+        if (bleScanner != null) bleScanner.stop();
+        if (wifiScanner != null) wifiScanner.stop();
+        try {
+            if (locationManager != null) locationManager.removeUpdates(gpsListener);
+        } catch (Exception ignored) {}
+        if (btnRadarToggle != null) {
+            btnRadarToggle.setText("Drone Radar: OFF");
+            btnRadarToggle.setBackground(roundBg(Color.parseColor("#334155"), 6, 0));
+            tvRadarStatus.setText("Drone Radar OFF (strict HackRF-only EMCON). Tap ON for BLE/Wi-Fi Remote ID + Signatures.");
+        }
+    }
+
+    private void handleDroneAlerts(List<DroneTracker.AlertEvent> events) {
+        if (events == null || events.isEmpty()) return;
+        DroneTracker.AlertEvent top = events.get(0);
+        tvRadarAlert.setText("! " + top.message);
+        tvRadarAlert.setVisibility(View.VISIBLE);
+        log("ALERT [" + top.kind + "] " + top.message);
+
+        // Vibrate (always) + optional audible beep (when Silent unchecked)
+        try {
+            Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (vib != null && vib.hasVibrator()) {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    vib.vibrate(VibrationEffect.createOneShot(250, VibrationEffect.DEFAULT_AMPLITUDE));
+                } else {
+                    vib.vibrate(250);
+                }
+            }
+        } catch (Exception ignored) {}
+
+        if (!radarMute) {
+            try {
+                ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_ALARM, 80);
+                tg.startTone("EMERGENCY".equals(top.kind) ? ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK
+                        : ToneGenerator.TONE_PROP_BEEP2, 300);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void refreshRadarUi() {
+        if (radarListBox == null) return;
+        List<DroneTracker.Contact> list = droneTracker.snapshot(System.currentTimeMillis());
+        radarListBox.removeAllViews();
+        if (list.isEmpty()) {
+            if (radarEnabled) {
+                tvRadarStatus.setText("Drone Radar ON — 0 active contacts (BLE/Wi-Fi + HackRF)");
+            }
+            return;
+        }
+        tvRadarStatus.setText("Active Drone Contacts: " + list.size() + " (tap for telemetry / watch)");
+        for (DroneTracker.Contact c : list) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            boolean urgent = c.rid.isEmergency() || (c.distanceM != null && c.distanceM <= DroneTracker.DEFAULT_NEAR_M);
+            int bgCol = urgent ? Color.parseColor("#3B0A0A")
+                    : (c.source == DroneTracker.Source.HACKRF_ANALOG ? Color.parseColor("#112A1F")
+                    : Color.parseColor("#1E2430"));
+            int strokeCol = urgent ? Color.parseColor("#EF4444")
+                    : (c.source == DroneTracker.Source.HACKRF_ANALOG ? Color.parseColor("#34D399")
+                    : Color.parseColor("#3B82F6"));
+            row.setBackground(roundBg(bgCol, 6, strokeCol));
+            row.setPadding(dp(8), dp(6), dp(8), dp(6));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, dp(4), 0, 0);
+            row.setLayoutParams(lp);
+
+            TextView t1 = new TextView(this);
+            t1.setText("[" + c.tag() + "] " + c.displayTitle());
+            t1.setTextColor(Color.WHITE);
+            t1.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            t1.setTextSize(11.5f);
+            row.addView(t1);
+
+            TextView t2 = new TextView(this);
+            t2.setText(c.detailLine());
+            t2.setTextColor(Color.parseColor("#CBD5E1"));
+            t2.setTypeface(Typeface.MONOSPACE);
+            t2.setTextSize(10.5f);
+            row.addView(t2);
+
+            row.setOnClickListener(v -> {
+                if (c.source == DroneTracker.Source.HACKRF_ANALOG) {
+                    etFreq.setText(String.format(Locale.US, "%.0f", c.freqMhz));
+                    applyFrequency(c.freqMhz);
+                    if (hackRf.findDevice() != null) onStartHackRfClicked();
+                    else startSim();
+                } else {
+                    showContactDetail(c);
+                }
+            });
+            radarListBox.addView(row);
+        }
+    }
+
+    private void showContactDetail(DroneTracker.Contact c) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Source: ").append(c.tag()).append("\n");
+        if (c.maker != null && !c.maker.isEmpty()) sb.append("Maker: ").append(c.maker).append("\n");
+        if (c.uasId != null && !c.uasId.isEmpty()) sb.append("UAS ID: ").append(c.uasId).append("\n");
+        if (c.mac != null && !c.mac.isEmpty()) sb.append("MAC/BSSID: ").append(c.mac).append("\n");
+        if (c.name != null && !c.name.isEmpty()) sb.append("Name/SSID: ").append(c.name).append("\n");
+        if (c.freqMhz > 0) sb.append(String.format(Locale.US, "Freq: %.1f MHz\n", c.freqMhz));
+        if (c.rssiDbm != 0) sb.append("RSSI: ").append(c.rssiDbm).append(" dBm\n");
+        if (c.rid.lat != null && c.rid.lon != null) {
+            sb.append(String.format(Locale.US, "\nDrone GPS: %.6f, %.6f\n", c.rid.lat, c.rid.lon));
+        }
+        if (c.rid.altGeoM != null) sb.append(String.format(Locale.US, "Altitude: %.1f m\n", c.rid.altGeoM));
+        if (c.rid.speedMps != null) sb.append(String.format(Locale.US, "Speed: %.1f m/s\n", c.rid.speedMps));
+        if (c.rid.headingDeg != null) sb.append(String.format(Locale.US, "Heading: %.0f deg\n", c.rid.headingDeg));
+        if (c.distanceM != null) {
+            sb.append(String.format(Locale.US, "Distance: %.0f m (bearing %.0f deg)\n",
+                    c.distanceM, c.bearingDeg != null ? c.bearingDeg : 0.0));
+        }
+        if (c.rid.opLat != null && c.rid.opLon != null) {
+            sb.append(String.format(Locale.US, "\nPilot/Operator GPS: %.6f, %.6f\n", c.rid.opLat, c.rid.opLon));
+            if (c.rid.opAltM != null) sb.append(String.format(Locale.US, "Operator Alt: %.1f m\n", c.rid.opAltM));
+        }
+        if (c.rid.selfId != null && !c.rid.selfId.isEmpty()) {
+            sb.append("\nSelf-ID: ").append(c.rid.selfId).append("\n");
+        }
+        if (c.rid.isEmergency()) sb.append("\n!!! EMERGENCY STATUS DECLARED !!!\n");
+
+        new AlertDialog.Builder(this)
+                .setTitle("Drone Contact Telemetry")
+                .setMessage(sb.toString())
+                .setPositiveButton("Close", null)
+                .show();
     }
 
     // --------------------------------------------------------- Band Scanner
@@ -1073,7 +1422,14 @@ public class MainActivity extends Activity {
                     }
 
                     @Override public void onHit(BandScanner.Hit hit) {
-                        ui.post(() -> addScanHitRow(hit));
+                        List<DroneTracker.AlertEvent> evs = droneTracker.onHackRfHit(
+                                hit.tuneMhz, hit.bwMhz, hit.overDb, hit.analog, hit.standard,
+                                hit.colour, System.currentTimeMillis());
+                        ui.post(() -> {
+                            addScanHitRow(hit);
+                            refreshRadarUi();
+                            handleDroneAlerts(evs);
+                        });
                     }
 
                     @Override public void onComplete(List<BandScanner.Hit> hits) {

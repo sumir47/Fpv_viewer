@@ -29,17 +29,19 @@ public final class BandScanner {
         public final double tuneMhz;
         public final String channelName;
         public final double overDb;
+        public final double bwMhz;
         public final boolean analog;
         public final String standard;
         public final boolean colour;
         public final Bitmap thumbnail;
 
-        Hit(double freqMhz, double tuneMhz, String channelName, double overDb,
+        Hit(double freqMhz, double tuneMhz, String channelName, double overDb, double bwMhz,
             boolean analog, String standard, boolean colour, Bitmap thumbnail) {
             this.freqMhz = freqMhz;
             this.tuneMhz = tuneMhz;
             this.channelName = channelName;
             this.overDb = overDb;
+            this.bwMhz = bwMhz;
             this.analog = analog;
             this.standard = standard;
             this.colour = colour;
@@ -52,8 +54,9 @@ public final class BandScanner {
                 return String.format(Locale.US, "%s%.0f MHz  [ANALOG %s %s]  +%.1f dB",
                         ch, tuneMhz, standard, colour ? "COLOUR" : "GREY", overDb);
             }
-            return String.format(Locale.US, "%s%.0f MHz  [RF signal, not analog]  +%.1f dB",
-                    ch, tuneMhz, overDb);
+            String rfClass = (bwMhz >= 8.0) ? "WIDEBAND DIGITAL/RF" : "RF SIGNAL";
+            return String.format(Locale.US, "%s%.0f MHz  [%s ~%.0f MHz]  +%.1f dB",
+                    ch, tuneMhz, rfClass, bwMhz, overDb);
         }
     }
 
@@ -218,7 +221,13 @@ public final class BandScanner {
                 if (cancelled.get()) break;
                 int bIdx = chosen.get(i);
                 double fMhz = binFreqs.get(bIdx);
-                double overDb = binDbs.get(bIdx) - floor;
+                double peakDb = binDbs.get(bIdx);
+                double overDb = peakDb - floor;
+                // Estimate -6 dB bandwidth around peak for wideband digital FPV / OcuSync classification
+                int loB = bIdx, hiB = bIdx;
+                while (loB > 0 && binDbs.get(loB - 1) >= peakDb - 6.0) loB--;
+                while (hiB + 1 < nb && binDbs.get(hiB + 1) >= peakDb - 6.0) hiB++;
+                double bwMhz = Math.max(1.0, binFreqs.get(hiB) - binFreqs.get(loB) + 1.0);
                 Channels.Channel ch = Channels.nearest(fMhz, 4.0);
                 double tuneMhz = (ch != null) ? ch.mhz : fMhz;
                 String chName = (ch != null) ? ch.name : null;
@@ -259,7 +268,7 @@ public final class BandScanner {
                         full.recycle();
                     }
                 }
-                Hit hit = new Hit(fMhz, tuneMhz, chName, overDb, analog, std, colour, thumb);
+                Hit hit = new Hit(fMhz, tuneMhz, chName, overDb, bwMhz, analog, std, colour, thumb);
                 hits.add(hit);
                 cb.onHit(hit);
             }

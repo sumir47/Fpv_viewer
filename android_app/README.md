@@ -33,4 +33,5 @@ Outputs `fpv-viewer-test.apk`.
 ## Credits & Licence
 - **[gilankpam/kepyur](https://github.com/gilankpam/kepyur)** (GPL-2.0): analog video decoder DSP (`native/dsp/*`).
 - **[abdukir/mi9-wifi-fpv](https://github.com/abdukir/mi9-wifi-fpv)** (GPL-2.0): reference `fpvrx.cpp` streaming pipeline, auto-shift estimator, and Gradle-free Android APK build script.
+- **[OffGridPete/Fieldwatch](https://github.com/OffGridPete/Fieldwatch)** (MIT License): reference ASTM F3411 / OpenDroneID BLE & Wi-Fi parser, CTA-2063 manufacturer table, and proximity/emergency/swarm alert logic.
 - The `kepyur` native integration is distributed under **GPL-2.0**; `kepyur` source is fetched at build time by `native/fetch-kepyur.sh` and not vendored in git.
