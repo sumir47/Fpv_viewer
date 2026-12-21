@@ -167,7 +167,9 @@ public class MainActivity extends Activity {
     // UI widgets
     private ScrollView rootScroll;
     private LinearLayout rootLayout;
-    private LinearLayout headerSection, controlsSection, radarSection, scanSection, logSection;
+    private LinearLayout headerSection, tabBar, fpvTabSection, controlsSection, radarSection, scanSection, logSection;
+    private Button tabFpv, tabRadar, tabScan;
+    private int activeTab = 0; // 0=FPV, 1=Fieldwatch Radar, 2=Band Scan
     private FrameLayout videoBox;
     private TextView tvTitle, tvDeviceStatus, tvEmconStatus, tvPowerStatus;
     private ImageView ivVideo;
@@ -175,7 +177,8 @@ public class MainActivity extends Activity {
     private TextView badgeLock, badgeVsync, badgeColour, badgeStd, badgeRec;
     private TextView tvTelemetry;
     private RssiGraphView rssiGraph;
-    private TextView tvRadarStatus, tvRadarAlert;
+    private DroneRadarView radarView;
+    private TextView tvRadarTelemetry, tvRadarStatus, tvRadarAlert;
     private LinearLayout radarListBox;
     private Button btnRadarToggle;
     private CheckBox cbRadarMute;
@@ -214,6 +217,25 @@ public class MainActivity extends Activity {
         @Override public void onStatusChanged(String p, int s, Bundle b) {}
         @Override public void onProviderEnabled(String p) {}
         @Override public void onProviderDisabled(String p) {}
+    };
+
+    private final Runnable radarSweepRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (radarView != null && radarEnabled) {
+                radarView.tickSweep();
+                if (tvRadarTelemetry != null) {
+                    tvRadarTelemetry.setText(String.format(Locale.US,
+                            "BLE pkts: %d | WiFi APs: %d (scans %d) | Last BLE: %s",
+                            bleScanner != null ? bleScanner.packetsSeen : 0,
+                            wifiScanner != null ? wifiScanner.lastApCount : 0,
+                            wifiScanner != null ? wifiScanner.scansCompleted : 0,
+                            bleScanner != null && !bleScanner.lastSeenDevice.isEmpty()
+                                    ? bleScanner.lastSeenDevice : "listening..."));
+                }
+                ui.postDelayed(this, 80);
+            }
+        }
     };
 
     private final Runnable healthRunnable = new Runnable() {
@@ -295,6 +317,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         ui.removeCallbacks(reconnectRunnable);
         ui.removeCallbacks(healthRunnable);
+        ui.removeCallbacks(radarSweepRunnable);
         stopDroneRadar();
         userWantsHackRf = false;
         stopAll();
@@ -534,7 +557,27 @@ public class MainActivity extends Activity {
         actionRow.addView(btnRec);
         actionRow.addView(btnSnapshot);
         headerSection.addView(actionRow);
+
+        // Top-level Tab Bar: FPV Video | Fieldwatch Radar | Band Scan
+        tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        tabBar.setPadding(0, dp(8), 0, dp(2));
+        tabFpv = makeButton("FPV Video", Color.parseColor("#1D4ED8"));
+        tabRadar = makeButton("Fieldwatch (0)", Color.parseColor("#1E293B"));
+        tabScan = makeButton("Band Scan", Color.parseColor("#1E293B"));
+        tabBar.addView(tabFpv);
+        tabBar.addView(tabRadar);
+        tabBar.addView(tabScan);
+        headerSection.addView(tabBar);
         rootLayout.addView(headerSection);
+
+        tabFpv.setOnClickListener(v -> switchTab(0));
+        tabRadar.setOnClickListener(v -> switchTab(1));
+        tabScan.setOnClickListener(v -> switchTab(2));
+
+        // Tab 0 container: FPV Video + Telemetry + RSSI + Controls
+        fpvTabSection = new LinearLayout(this);
+        fpvTabSection.setOrientation(LinearLayout.VERTICAL);
 
         // Video display container (tap to toggle fullscreen!)
         videoBox = new FrameLayout(this);
@@ -573,7 +616,7 @@ public class MainActivity extends Activity {
         badgeBar.addView(badgeRec);
         videoBox.addView(badgeBar, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
-        rootLayout.addView(videoBox);
+        fpvTabSection.addView(videoBox);
 
         // Telemetry line
         tvTelemetry = new TextView(this);
@@ -583,7 +626,7 @@ public class MainActivity extends Activity {
         tvTelemetry.setBackground(roundBg(Color.parseColor("#161B24"), 6, Color.parseColor("#263042")));
         tvTelemetry.setPadding(dp(8), dp(6), dp(8), dp(6));
         tvTelemetry.setText("FPS: 0.0 | Dec: 0 ms | USB: 0.0 MSPS | RMS: 0.0 | LNA 24 / VGA 24");
-        rootLayout.addView(tvTelemetry);
+        fpvTabSection.addView(tvTelemetry);
 
         // RSSI 30s signal graph (for antenna pointing / DF)
         rssiGraph = new RssiGraphView(this);
@@ -591,7 +634,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
         rlp.setMargins(0, dp(6), 0, 0);
         rssiGraph.setLayoutParams(rlp);
-        rootLayout.addView(rssiGraph);
+        fpvTabSection.addView(rssiGraph);
 
         // Controls card
         controlsSection = new LinearLayout(this);
@@ -695,9 +738,10 @@ public class MainActivity extends Activity {
         vgaRow.addView(tvVgaVal);
         vgaRow.addView(sbVga, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         controlsSection.addView(vgaRow);
-        rootLayout.addView(controlsSection);
+        fpvTabSection.addView(controlsSection);
+        rootLayout.addView(fpvTabSection);
 
-        // Unified Drone Radar card (BLE/Wi-Fi Remote ID + Signatures + HackRF RF)
+        // Tab 1: Unified Fieldwatch Drone Radar (BLE/Wi-Fi Remote ID + Signatures + HackRF RF)
         radarSection = new LinearLayout(this);
         radarSection.setOrientation(LinearLayout.VERTICAL);
         radarSection.setBackground(roundBg(Color.parseColor("#161B24"), 8, Color.parseColor("#263042")));
@@ -707,16 +751,40 @@ public class MainActivity extends Activity {
         rdlp.setMargins(0, dp(8), 0, 0);
         radarSection.setLayoutParams(rdlp);
 
+        radarView = new DroneRadarView(this);
+        LinearLayout.LayoutParams rvlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(220));
+        rvlp.setMargins(0, 0, 0, dp(8));
+        radarView.setLayoutParams(rvlp);
+        radarSection.addView(radarView);
+
+        tvRadarTelemetry = new TextView(this);
+        tvRadarTelemetry.setTypeface(Typeface.MONOSPACE);
+        tvRadarTelemetry.setTextSize(10.5f);
+        tvRadarTelemetry.setTextColor(Color.parseColor("#93C5FD"));
+        tvRadarTelemetry.setBackground(roundBg(Color.parseColor("#0B0E14"), 6, Color.parseColor("#1E293B")));
+        tvRadarTelemetry.setPadding(dp(8), dp(5), dp(8), dp(5));
+        tvRadarTelemetry.setText("BLE pkts: 0 | WiFi APs: 0 | Tap 'Start Fieldwatch' to scan");
+        radarSection.addView(tvRadarTelemetry);
+
         LinearLayout radarHdr = new LinearLayout(this);
         radarHdr.setOrientation(LinearLayout.HORIZONTAL);
         radarHdr.setGravity(Gravity.CENTER_VERTICAL);
+        radarHdr.setPadding(0, dp(6), 0, 0);
         btnRadarToggle = new Button(this);
-        btnRadarToggle.setText("Drone Radar: OFF");
+        btnRadarToggle.setText("Start Fieldwatch");
         btnRadarToggle.setAllCaps(false);
         btnRadarToggle.setTextColor(Color.WHITE);
         btnRadarToggle.setTextSize(12);
-        btnRadarToggle.setBackground(roundBg(Color.parseColor("#334155"), 6, 0));
-        btnRadarToggle.setPadding(dp(10), dp(6), dp(10), dp(6));
+        btnRadarToggle.setBackground(roundBg(Color.parseColor("#047857"), 6, 0));
+        btnRadarToggle.setPadding(dp(8), dp(6), dp(8), dp(6));
+        Button btnTestRid = new Button(this);
+        btnTestRid.setText("Test Drone");
+        btnTestRid.setAllCaps(false);
+        btnTestRid.setTextColor(Color.WHITE);
+        btnTestRid.setTextSize(11.5f);
+        btnTestRid.setBackground(roundBg(Color.parseColor("#0284C7"), 6, 0));
+        btnTestRid.setPadding(dp(8), dp(6), dp(8), dp(6));
         cbRadarMute = makeCheckBox("Silent", radarMute, true);
         Button btnClearRadar = new Button(this);
         btnClearRadar.setText("Clear");
@@ -726,10 +794,11 @@ public class MainActivity extends Activity {
         btnClearRadar.setBackground(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
         btnClearRadar.setPadding(dp(8), dp(6), dp(8), dp(6));
         radarHdr.addView(btnRadarToggle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
-        radarHdr.addView(cbRadarMute, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams clbp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clbp.setMarginStart(dp(4));
-        radarHdr.addView(btnClearRadar, clbp);
+        LinearLayout.LayoutParams tdbp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tdbp.setMarginStart(dp(4));
+        radarHdr.addView(btnTestRid, tdbp);
+        radarHdr.addView(cbRadarMute, tdbp);
+        radarHdr.addView(btnClearRadar, tdbp);
         radarSection.addView(radarHdr);
 
         tvRadarAlert = new TextView(this);
@@ -745,7 +814,7 @@ public class MainActivity extends Activity {
         radarSection.addView(tvRadarAlert, alp);
 
         tvRadarStatus = new TextView(this);
-        tvRadarStatus.setText("Drone Radar OFF (strict HackRF-only EMCON). Tap ON for BLE/Wi-Fi Remote ID + Signatures.");
+        tvRadarStatus.setText("Fieldwatch OFF (strict HackRF-only EMCON). Tap 'Start Fieldwatch' for BLE/Wi-Fi Remote ID + Signatures.");
         tvRadarStatus.setTextColor(Color.parseColor("#94A3B8"));
         tvRadarStatus.setTextSize(11f);
         tvRadarStatus.setPadding(0, dp(4), 0, dp(4));
@@ -757,6 +826,7 @@ public class MainActivity extends Activity {
         rootLayout.addView(radarSection);
 
         btnRadarToggle.setOnClickListener(v -> toggleDroneRadar());
+        btnTestRid.setOnClickListener(v -> injectTestDrone());
         cbRadarMute.setOnCheckedChangeListener((b, checked) -> radarMute = checked);
         btnClearRadar.setOnClickListener(v -> {
             droneTracker.clear();
@@ -981,6 +1051,56 @@ public class MainActivity extends Activity {
         btnRec.setOnClickListener(v -> toggleRecording());
         btnSnapshot.setOnClickListener(v -> saveSnapshot());
         btnScan.setOnClickListener(v -> toggleScan());
+        switchTab(0);
+    }
+
+    private void switchTab(int idx) {
+        activeTab = idx;
+        fpvTabSection.setVisibility(idx == 0 ? View.VISIBLE : View.GONE);
+        radarSection.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
+        scanSection.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
+        int activeCol = nightMode ? Color.parseColor("#991B1B") : Color.parseColor("#1D4ED8");
+        int idleCol = nightMode ? Color.parseColor("#2A0808") : Color.parseColor("#1E293B");
+        tabFpv.setBackground(roundBg(idx == 0 ? activeCol : idleCol, 8, 0));
+        tabRadar.setBackground(roundBg(idx == 1 ? activeCol : idleCol, 8, 0));
+        tabScan.setBackground(roundBg(idx == 2 ? activeCol : idleCol, 8, 0));
+    }
+
+    private void injectTestDrone() {
+        // Feeds a real ASTM F3411 binary message pack through OpenDroneIdParser + DroneTracker
+        byte[] msg0 = new byte[25];
+        msg0[0] = 0x00; msg0[1] = 0x12;
+        byte[] ser = "1581F5BKD000TEST0001".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        System.arraycopy(ser, 0, msg0, 2, ser.length);
+
+        byte[] msg1 = new byte[25];
+        msg1[0] = 0x10; msg1[1] = (byte) ((2 << 4) | (1 << 1)); // airborne, EW=1
+        msg1[2] = 45; // 225 deg
+        msg1[3] = 48; // 12.0 m/s
+        java.nio.ByteBuffer bb1 = java.nio.ByteBuffer.wrap(msg1).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bb1.putInt(5, 286139000); bb1.putInt(9, 772090000); bb1.putShort(15, (short) 2240); // 120m
+
+        byte[] msg4 = new byte[25];
+        msg4[0] = 0x40; msg4[1] = 0x01;
+        java.nio.ByteBuffer bb4 = java.nio.ByteBuffer.wrap(msg4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bb4.putInt(2, 286125000); bb4.putInt(6, 772080000); bb4.putShort(18, (short) 2420); // pilot
+
+        byte[] pack = new byte[2 + 3 + 75];
+        pack[0] = 0x0D; pack[1] = 0x01;
+        pack[2] = (byte) 0xF0; pack[3] = 25; pack[4] = 3;
+        System.arraycopy(msg0, 0, pack, 5, 25);
+        System.arraycopy(msg1, 0, pack, 30, 25);
+        System.arraycopy(msg4, 0, pack, 55, 25);
+
+        OpenDroneIdParser.Decoded dec = OpenDroneIdParser.parseBleServiceData(pack);
+        droneTracker.setPhoneLocation(28.6135, 77.2088);
+        long now = System.currentTimeMillis();
+        List<DroneTracker.AlertEvent> e1 = droneTracker.onRemoteId(true, "60:60:1F:DE:AD:01", "DJI-TEST", 2400, -58, dec, now);
+        List<DroneTracker.AlertEvent> e2 = droneTracker.onHackRfHit(5806.0, 14.0, 19.2, true, "PAL", true, now);
+        refreshRadarUi();
+        if (!e1.isEmpty()) handleDroneAlerts(e1);
+        else if (!e2.isEmpty()) handleDroneAlerts(e2);
+        log("Injected simulated DJI Remote ID + 5806 MHz Analog FPV contact into Fieldwatch.");
     }
 
     private void applySavedUiSelections() {
@@ -1021,7 +1141,9 @@ public class MainActivity extends Activity {
         radarSection.setBackground(roundBg(card, 8, border));
         scanSection.setBackground(roundBg(card, 8, border));
         rssiGraph.setNightMode(nightMode);
+        if (radarView != null) radarView.setNightMode(nightMode);
         btnNight.setText(nightMode ? "DAY" : "NVG");
+        switchTab(activeTab);
     }
 
     private void toggleFullscreen() {
@@ -1029,8 +1151,13 @@ public class MainActivity extends Activity {
         int vis = fullscreen ? View.GONE : View.VISIBLE;
         headerSection.setVisibility(vis);
         controlsSection.setVisibility(vis);
-        radarSection.setVisibility(vis);
-        scanSection.setVisibility(vis);
+        if (fullscreen) {
+            fpvTabSection.setVisibility(View.VISIBLE);
+            radarSection.setVisibility(View.GONE);
+            scanSection.setVisibility(View.GONE);
+        } else {
+            switchTab(activeTab);
+        }
         logSection.setVisibility(vis);
         LinearLayout.LayoutParams vlp = (LinearLayout.LayoutParams) videoBox.getLayoutParams();
         vlp.height = fullscreen
@@ -1244,25 +1371,30 @@ public class MainActivity extends Activity {
             }
         } catch (SecurityException ignored) {} catch (Exception ignored) {}
 
-        btnRadarToggle.setText("Drone Radar: ON");
-        btnRadarToggle.setBackground(roundBg(Color.parseColor("#047857"), 6, 0));
+        btnRadarToggle.setText("Stop Fieldwatch");
+        btnRadarToggle.setBackground(roundBg(Color.parseColor("#B91C1C"), 6, 0));
+        if (radarView != null) radarView.setActive(true);
+        ui.removeCallbacks(radarSweepRunnable);
+        ui.post(radarSweepRunnable);
         String activeStr = (bleOk ? "BLE " : "") + (wifiOk ? "WiFi " : "") + "+ HackRF";
-        tvRadarStatus.setText("Scanning: " + activeStr.trim() + "  (Remote ID 0xFFFA / FA:0B:BC + OUI/SSID)");
-        log("Drone Radar ENABLED (" + activeStr.trim() + ")");
+        tvRadarStatus.setText("Fieldwatch LIVE: " + activeStr.trim() + "  (Remote ID 0xFFFA / FA:0B:BC + OUI/SSID)");
+        log("Fieldwatch Radar ENABLED (" + activeStr.trim() + ")");
         refreshRadarUi();
     }
 
     private void stopDroneRadar() {
         radarEnabled = false;
+        ui.removeCallbacks(radarSweepRunnable);
+        if (radarView != null) radarView.setActive(false);
         if (bleScanner != null) bleScanner.stop();
         if (wifiScanner != null) wifiScanner.stop();
         try {
             if (locationManager != null) locationManager.removeUpdates(gpsListener);
         } catch (Exception ignored) {}
         if (btnRadarToggle != null) {
-            btnRadarToggle.setText("Drone Radar: OFF");
-            btnRadarToggle.setBackground(roundBg(Color.parseColor("#334155"), 6, 0));
-            tvRadarStatus.setText("Drone Radar OFF (strict HackRF-only EMCON). Tap ON for BLE/Wi-Fi Remote ID + Signatures.");
+            btnRadarToggle.setText("Start Fieldwatch");
+            btnRadarToggle.setBackground(roundBg(Color.parseColor("#047857"), 6, 0));
+            tvRadarStatus.setText("Fieldwatch OFF (strict HackRF-only EMCON). Tap 'Start Fieldwatch' for BLE/Wi-Fi Remote ID + Signatures.");
         }
     }
 
@@ -1297,6 +1429,8 @@ public class MainActivity extends Activity {
     private void refreshRadarUi() {
         if (radarListBox == null) return;
         List<DroneTracker.Contact> list = droneTracker.snapshot(System.currentTimeMillis());
+        if (radarView != null) radarView.setContacts(list);
+        if (tabRadar != null) tabRadar.setText("Fieldwatch (" + list.size() + ")");
         radarListBox.removeAllViews();
         if (list.isEmpty()) {
             if (radarEnabled) {
@@ -1338,6 +1472,7 @@ public class MainActivity extends Activity {
 
             row.setOnClickListener(v -> {
                 if (c.source == DroneTracker.Source.HACKRF_ANALOG) {
+                    switchTab(0);
                     etFreq.setText(String.format(Locale.US, "%.0f", c.freqMhz));
                     applyFrequency(c.freqMhz);
                     if (hackRf.findDevice() != null) onStartHackRfClicked();

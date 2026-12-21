@@ -35,6 +35,8 @@ public final class BleDroneScanner {
     private final Listener listener;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private BluetoothLeScanner scanner;
+    public volatile long packetsSeen = 0;
+    public volatile String lastSeenDevice = "";
 
     private final ScanCallback callback = new ScanCallback() {
         @Override
@@ -115,6 +117,9 @@ public final class BleDroneScanner {
         String mac = (res.getDevice() != null) ? res.getDevice().getAddress() : "";
         String name = rec.getDeviceName();
         int rssi = res.getRssi();
+        packetsSeen++;
+        if (name != null && !name.isEmpty()) lastSeenDevice = name + " (" + rssi + " dBm)";
+        else if (!mac.isEmpty()) lastSeenDevice = mac + " (" + rssi + " dBm)";
 
         // 1. Check ASTM F3411 / OpenDroneID Service Data UUID 0xFFFA
         byte[] odidData = rec.getServiceData(UUID_ODID);

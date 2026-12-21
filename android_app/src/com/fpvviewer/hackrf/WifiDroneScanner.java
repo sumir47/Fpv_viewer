@@ -35,6 +35,8 @@ public final class WifiDroneScanner {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private WifiManager wifiManager;
     private boolean receiverRegistered = false;
+    public volatile int lastApCount = 0;
+    public volatile long scansCompleted = 0;
 
     private final BroadcastReceiver scanReceiver = new BroadcastReceiver() {
         @Override
@@ -118,6 +120,8 @@ public final class WifiDroneScanner {
             return;
         }
         if (results == null) return;
+        lastApCount = results.size();
+        scansCompleted++;
 
         for (ScanResult sr : results) {
             if (sr == null) continue;
