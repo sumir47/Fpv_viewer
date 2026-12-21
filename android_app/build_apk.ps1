@@ -13,7 +13,7 @@ $buildDir = "$appDir\build"
 $genDir = "$buildDir\gen"
 $clsDir = "$buildDir\classes"
 $dexDir = "$buildDir\dex"
-$outApk = "D:\Projects\fpv_viewer\fpv-viewer-test.apk"
+$outApk = "D:\Projects\fpv_viewer\fpv-viewer-v2.0.apk"
 
 if (Test-Path $buildDir) { Remove-Item -Recurse -Force $buildDir }
 New-Item -ItemType Directory -Force -Path $genDir, $clsDir, $dexDir | Out-Null

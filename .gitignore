@@ -25,4 +25,7 @@ android_app/native/third_party/
 android_app/debug.keystore
 *.idsig
 fpv-viewer-test.apk
+fpv-viewer-testV1.apk
+fpv-viewer-v2.0.apk
 fpv-hackrf-kepyur.apk
+fpv-hackrf-kepyur-v2.0.apk

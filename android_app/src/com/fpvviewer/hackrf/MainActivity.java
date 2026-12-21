@@ -1,29 +1,37 @@
 package com.fpvviewer.hackrf;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -43,18 +51,28 @@ import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileWriter;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Test APK Activity for receiving & decoding analog FPV video from a HackRF One
- * over Android USB Host (OTG), with a built-in real FM simulator for testing.
+ * FPV HackRF v2.0 (Field-Hardened)
+ * - Foreground service + wake lock (survives screen lock / backgrounding)
+ * - USB watchdog & auto-recovery on disconnect / stall
+ * - Multi-band presets (1.2G / 2.4G / 3.3G / 4.9G / 5.8G / 5.9-6.0G)
+ * - Band scanner with FFT peak finder & analog video verification
+ * - Hardware H.264 MP4 DVR with 5-minute segments, UTC OSD burn-in & JSON sidecar
+ * - Live RSSI + 30-second trend graph, fullscreen immersive mode, NVG red-light mode
+ * - Battery/thermal monitor, EMCON check, rotating session log, and wipe captures
  */
 public class MainActivity extends Activity {
+    private static final String PREFS = "fpv_hackrf_v2";
     private static final int[] SAMPLE_RATES = {20_000_000, 16_000_000, 10_000_000};
     private static final String[] SAMPLE_RATE_LABELS = {"20 MSPS", "16 MSPS", "10 MSPS"};
     private static final String[] STD_LABELS = {"Auto", "PAL", "NTSC"};
@@ -66,12 +84,17 @@ public class MainActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private HackRfUsb hackRf;
+    private SessionLogger sessionLogger;
+    private VideoRecorder recorder;
+    private BandScanner activeScanner;
     private volatile KepyurNative kepyurEngine = null;
     private SimSource simSource;
 
-    // Radio state
-    private volatile String mode = "idle"; // idle, hackrf, sim
-    private volatile double freqMhz = 5806.0; // R5 default
+    // Radio & operator state
+    private volatile String mode = "idle"; // idle, hackrf, sim, scanning
+    private volatile boolean userWantsHackRf = false;
+    private volatile int reconnectBackoffMs = 1000;
+    private volatile double freqMhz = 5806.0;
     private volatile int sampleRateHz = 20_000_000;
     private volatile String stdSetting = "Auto";
     private volatile String stdResolved = null;
@@ -82,11 +105,19 @@ public class MainActivity extends Activity {
     private volatile int lnaGain = 24;
     private volatile int vgaGain = 24;
     private volatile boolean ampEnabled = false;
+    private volatile boolean nightMode = false;
+    private volatile boolean privateCaptureStore = false;
+    private volatile boolean fullscreen = false;
+
     private volatile Double cachedOffsetHz = null;
     private volatile int frameCycles = 0;
     private Double smoothLo = null, smoothHi = null;
 
-    // Decode pipeline (zero-copy triple-buffered window swap so USB never stalls)
+    // Single-owner gain synchronization (fixes dual-thread gain race)
+    private final Object gainLock = new Object();
+    private long lastGainStepMs = 0;
+
+    // Decode pipeline (zero-copy triple-buffered window swap)
     private final Object windowLock = new Object();
     private byte[] captureAccum = new byte[0];
     private int capturePos = 0;
@@ -100,6 +131,7 @@ public class MainActivity extends Activity {
     private Thread[] workerThreads = new Thread[0];
     private Bitmap boundBitmap = null;
     private long lastHudUpdateMs = 0;
+    private long lastRssiUpdateMs = 0;
 
     // FPS tracking
     private long fpsWinStartMs = 0;
@@ -111,22 +143,55 @@ public class MainActivity extends Activity {
     private int lastBmpW = 0, lastBmpH = 0;
     private final Object bmpLock = new Object();
 
+    // Battery / thermal
+    private volatile int batteryPct = -1;
+    private volatile float batteryTempC = 0f;
+    private volatile String thermalLabel = "OK";
+    private boolean thermalSteppedDown = false;
+
     // UI widgets
-    private TextView tvDeviceStatus;
+    private ScrollView rootScroll;
+    private LinearLayout rootLayout;
+    private LinearLayout headerSection, controlsSection, scanSection, logSection;
+    private FrameLayout videoBox;
+    private TextView tvTitle, tvDeviceStatus, tvEmconStatus, tvPowerStatus;
     private ImageView ivVideo;
     private TextView tvOverlayHint;
-    private TextView badgeLock, badgeVsync, badgeColour, badgeStd;
+    private TextView badgeLock, badgeVsync, badgeColour, badgeStd, badgeRec;
     private TextView tvTelemetry;
+    private RssiGraphView rssiGraph;
+    private TextView tvScanStatus;
+    private LinearLayout scanResultsBox;
     private TextView tvLog;
     private ScrollView svLog;
-    private Button btnStartRf, btnStartSim, btnStop, btnSnapshot;
-    private Spinner spBand, spChannel, spRate, spStd;
+    private Button btnStartRf, btnStartSim, btnStop, btnRec, btnSnapshot, btnScan, btnNight;
+    private Spinner spBand, spChannel, spRate, spStd, spScanPreset;
     private EditText etFreq;
-    private CheckBox cbColour, cbAutoGain, cbAmp, cbComb, cbSmooth;
+    private CheckBox cbColour, cbAutoGain, cbAmp, cbComb, cbSmooth, cbPrivateStore;
     private SeekBar sbLna, sbVga;
     private TextView tvLnaVal, tvVgaVal;
     private final StringBuilder logBuf = new StringBuilder();
     private boolean receiversRegistered = false;
+    private boolean suppressSpinnerEvents = true;
+
+    private final Runnable reconnectRunnable = () -> {
+        if (!userWantsHackRf || !"idle".equals(mode)) return;
+        UsbDevice dev = hackRf.findDevice();
+        if (dev != null && hackRf.hasPermission(dev)) {
+            log("Watchdog: reconnecting HackRF...");
+            startHackRfInternal(dev);
+        } else {
+            scheduleReconnect();
+        }
+    };
+
+    private final Runnable healthRunnable = new Runnable() {
+        @Override
+        public void run() {
+            updateHealthAndEmcon();
+            ui.postDelayed(this, 5000);
+        }
+    };
 
     private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
         @Override
@@ -139,6 +204,7 @@ public class MainActivity extends Activity {
                     log("USB permission granted for " + dev.getProductName());
                     startHackRfInternal(dev);
                 } else {
+                    userWantsHackRf = false;
                     log("USB permission DENIED by user.");
                     updateDeviceBanner();
                 }
@@ -147,13 +213,21 @@ public class MainActivity extends Activity {
                 if (HackRfUsb.isHackRf(dev)) {
                     log("HackRF attached via USB.");
                     updateDeviceBanner();
+                    if (userWantsHackRf && "idle".equals(mode) && hackRf.hasPermission(dev)) {
+                        reconnectBackoffMs = 1000;
+                        startHackRfInternal(dev);
+                    }
                 }
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
                 UsbDevice dev = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 if (HackRfUsb.isHackRf(dev)) {
                     log("HackRF detached.");
                     if ("hackrf".equals(mode)) {
-                        stopAll();
+                        stopStreamKeepIntent();
+                        if (userWantsHackRf) {
+                            log("Watchdog armed: will auto-resume when HackRF returns.");
+                            scheduleReconnect();
+                        }
                     }
                     updateDeviceBanner();
                 }
@@ -164,28 +238,54 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        sessionLogger = new SessionLogger(this);
         hackRf = new HackRfUsb(this);
+        loadPrefs();
+        recorder = new VideoRecorder(this, privateCaptureStore);
         buildUi();
+        applySavedUiSelections();
+        applyThemePalette();
         registerUsbReceivers();
         updateDeviceBanner();
+        updateHealthAndEmcon();
+        ui.postDelayed(healthRunnable, 5000);
+
         if (KepyurNative.AVAILABLE) {
-            log("Native kepyur C++20 DSP engine LOADED (720px PAL/NTSC, strips, weak-signal hold).");
+            log("v2.0 ready | Engine: kepyur C++20 native (720px, strips, weak-signal hold).");
         } else {
-            log("Native kepyur not bundled (" + KepyurNative.LOAD_ERROR + "). Using Java fallback decoder.");
+            log("v2.0 ready | Engine: Java dual-worker decoder (build in CI/Codespace for kepyur C++).");
         }
-        log("Ready. Tap 'Test Sim' to verify decoder, or plug HackRF One via OTG and tap 'Start HackRF'.");
     }
 
     @Override
     protected void onDestroy() {
+        ui.removeCallbacks(reconnectRunnable);
+        ui.removeCallbacks(healthRunnable);
+        userWantsHackRf = false;
         stopAll();
+        FpvForegroundService.stop(this);
         if (receiversRegistered) {
-            try {
-                unregisterReceiver(usbReceiver);
-            } catch (Exception ignored) {}
+            try { unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
             receiversRegistered = false;
         }
         super.onDestroy();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        // Gloved hardware-button shortcuts: Volume Up/Down cycles channels in current band
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            int count = spChannel.getCount();
+            if (count > 0) {
+                int cur = spChannel.getSelectedItemPosition();
+                int next = (keyCode == KeyEvent.KEYCODE_VOLUME_UP)
+                        ? (cur + 1) % count
+                        : (cur - 1 + count) % count;
+                spChannel.setSelection(next);
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     private void registerUsbReceivers() {
@@ -203,7 +303,42 @@ public class MainActivity extends Activity {
         receiversRegistered = true;
     }
 
-    // ------------------------------------------------------------------ UI
+    // --------------------------------------------------------- Persistence
+    private void loadPrefs() {
+        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+        freqMhz = Double.longBitsToDouble(p.getLong("freq_bits", Double.doubleToLongBits(5806.0)));
+        sampleRateHz = p.getInt("sample_rate", 20_000_000);
+        stdSetting = p.getString("std", "Auto");
+        stdResolved = "Auto".equals(stdSetting) ? null : stdSetting;
+        colourEnabled = p.getBoolean("colour", true);
+        combEnabled = p.getBoolean("comb", false);
+        smoothLinesEnabled = p.getBoolean("smooth", true);
+        autoGain = p.getBoolean("auto_gain", true);
+        lnaGain = p.getInt("lna", 24);
+        vgaGain = p.getInt("vga", 24);
+        ampEnabled = p.getBoolean("amp", false);
+        nightMode = p.getBoolean("night_mode", false);
+        privateCaptureStore = p.getBoolean("private_store", false);
+    }
+
+    private void savePrefs() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putLong("freq_bits", Double.doubleToLongBits(freqMhz))
+                .putInt("sample_rate", sampleRateHz)
+                .putString("std", stdSetting)
+                .putBoolean("colour", colourEnabled)
+                .putBoolean("comb", combEnabled)
+                .putBoolean("smooth", smoothLinesEnabled)
+                .putBoolean("auto_gain", autoGain)
+                .putInt("lna", lnaGain)
+                .putInt("vga", vgaGain)
+                .putBoolean("amp", ampEnabled)
+                .putBoolean("night_mode", nightMode)
+                .putBoolean("private_store", privateCaptureStore)
+                .apply();
+    }
+
+    // --------------------------------------------------------- UI Builders
     private int dp(int v) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
@@ -213,9 +348,7 @@ public class MainActivity extends Activity {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
         d.setCornerRadius(dp(radiusDp));
-        if (strokeColor != 0) {
-            d.setStroke(dp(1), strokeColor);
-        }
+        if (strokeColor != 0) d.setStroke(dp(1), strokeColor);
         return d;
     }
 
@@ -227,7 +360,7 @@ public class MainActivity extends Activity {
         b.setTextSize(12);
         b.setSingleLine(true);
         b.setBackground(roundBg(bgColor, 8, 0));
-        b.setPadding(dp(6), dp(8), dp(6), dp(8));
+        b.setPadding(dp(6), dp(9), dp(6), dp(9));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         lp.setMargins(dp(3), 0, dp(3), 0);
@@ -240,7 +373,7 @@ public class MainActivity extends Activity {
             @Override
             public View getView(int position, View convertView, ViewGroup parent) {
                 TextView tv = (TextView) super.getView(position, convertView, parent);
-                tv.setTextColor(Color.WHITE);
+                tv.setTextColor(nightMode ? Color.parseColor("#FCA5A5") : Color.WHITE);
                 tv.setTextSize(13);
                 tv.setPadding(dp(6), dp(6), dp(4), dp(6));
                 return tv;
@@ -249,8 +382,8 @@ public class MainActivity extends Activity {
             @Override
             public View getDropDownView(int position, View convertView, ViewGroup parent) {
                 TextView tv = (TextView) super.getDropDownView(position, convertView, parent);
-                tv.setTextColor(Color.WHITE);
-                tv.setBackgroundColor(Color.parseColor("#1E2430"));
+                tv.setTextColor(nightMode ? Color.parseColor("#FCA5A5") : Color.WHITE);
+                tv.setBackgroundColor(nightMode ? Color.parseColor("#1F0707") : Color.parseColor("#1E2430"));
                 tv.setTextSize(14);
                 tv.setPadding(dp(12), dp(10), dp(12), dp(10));
                 return tv;
@@ -264,7 +397,7 @@ public class MainActivity extends Activity {
         cb.setChecked(checked);
         cb.setEnabled(enabled);
         cb.setTextColor(enabled ? Color.WHITE : Color.parseColor("#64748B"));
-        cb.setTextSize(13);
+        cb.setTextSize(12.5f);
         int[][] states = new int[][]{
                 new int[]{-android.R.attr.state_enabled},
                 new int[]{android.R.attr.state_checked},
@@ -289,13 +422,19 @@ public class MainActivity extends Activity {
         tv.setPadding(dp(6), dp(3), dp(6), dp(3));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMarginEnd(dp(5));
+        lp.setMarginEnd(dp(4));
         tv.setLayoutParams(lp);
         return tv;
     }
 
     private void setBadge(TextView tv, String text, boolean good, boolean warn) {
         tv.setText(text);
+        if (nightMode) {
+            tv.setTextColor(good ? Color.parseColor("#FEE2E2") : Color.parseColor("#FCA5A5"));
+            tv.setBackground(roundBg(good ? Color.parseColor("#991B1B") : Color.parseColor("#2A0808"), 5,
+                    Color.parseColor("#7F1D1D")));
+            return;
+        }
         if (good) {
             tv.setTextColor(Color.parseColor("#0B2A1A"));
             tv.setBackground(roundBg(Color.parseColor("#34D399"), 5, 0));
@@ -309,48 +448,64 @@ public class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        ScrollView rootScroll = new ScrollView(this);
-        rootScroll.setBackgroundColor(Color.parseColor("#0F131A"));
+        rootScroll = new ScrollView(this);
+        rootLayout = new LinearLayout(this);
+        rootLayout.setOrientation(LinearLayout.VERTICAL);
+        rootLayout.setPadding(dp(10), dp(8), dp(10), dp(16));
+        rootScroll.addView(rootLayout);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(10), dp(10), dp(10), dp(16));
-        rootScroll.addView(root);
+        // Header section
+        headerSection = new LinearLayout(this);
+        headerSection.setOrientation(LinearLayout.VERTICAL);
 
-        // Header
-        TextView title = new TextView(this);
-        title.setText("FPV Analog Receiver — HackRF ("
-                + (KepyurNative.AVAILABLE ? "kepyur C++" : "Java Test") + ")");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(17);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        root.addView(title);
+        tvTitle = new TextView(this);
+        tvTitle.setText("FPV HackRF v2.0 (" + (KepyurNative.AVAILABLE ? "kepyur C++" : "Java") + ")");
+        tvTitle.setTextColor(Color.WHITE);
+        tvTitle.setTextSize(17);
+        tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        headerSection.addView(tvTitle);
 
         tvDeviceStatus = new TextView(this);
         tvDeviceStatus.setTextSize(12);
         tvDeviceStatus.setTextColor(Color.parseColor("#9BA3B4"));
-        tvDeviceStatus.setPadding(0, dp(2), 0, dp(8));
-        root.addView(tvDeviceStatus);
+        headerSection.addView(tvDeviceStatus);
 
-        // Action buttons
+        LinearLayout statusMetaRow = new LinearLayout(this);
+        statusMetaRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusMetaRow.setPadding(0, dp(2), 0, dp(6));
+        tvEmconStatus = new TextView(this);
+        tvEmconStatus.setTextSize(11);
+        tvEmconStatus.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvPowerStatus = new TextView(this);
+        tvPowerStatus.setTextSize(11);
+        tvPowerStatus.setTypeface(Typeface.MONOSPACE);
+        tvPowerStatus.setGravity(Gravity.END);
+        statusMetaRow.addView(tvEmconStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        statusMetaRow.addView(tvPowerStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        headerSection.addView(statusMetaRow);
+
+        // Primary action row
         LinearLayout actionRow = new LinearLayout(this);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnStartRf = makeButton("Start HackRF", Color.parseColor("#2563EB"));
-        btnStartSim = makeButton("Test Sim", Color.parseColor("#0D9488"));
+        btnStartRf = makeButton("Start RF", Color.parseColor("#2563EB"));
+        btnStartSim = makeButton("Sim", Color.parseColor("#0D9488"));
         btnStop = makeButton("Stop", Color.parseColor("#DC2626"));
+        btnRec = makeButton("REC", Color.parseColor("#7C3AED"));
         btnSnapshot = makeButton("Snap", Color.parseColor("#475569"));
         btnStop.setEnabled(false);
         actionRow.addView(btnStartRf);
         actionRow.addView(btnStartSim);
         actionRow.addView(btnStop);
+        actionRow.addView(btnRec);
         actionRow.addView(btnSnapshot);
-        root.addView(actionRow);
+        headerSection.addView(actionRow);
+        rootLayout.addView(headerSection);
 
-        // Video display container
-        FrameLayout videoBox = new FrameLayout(this);
+        // Video display container (tap to toggle fullscreen!)
+        videoBox = new FrameLayout(this);
         videoBox.setBackground(roundBg(Color.BLACK, 8, Color.parseColor("#293241")));
         LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(255));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(250));
         vlp.setMargins(0, dp(8), 0, dp(6));
         videoBox.setLayoutParams(vlp);
 
@@ -360,10 +515,10 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         tvOverlayHint = new TextView(this);
-        tvOverlayHint.setText("No active stream\nPlug HackRF One via OTG or tap 'Test Sim'");
+        tvOverlayHint.setText("Tap video for Fullscreen  |  Vol+/- changes channel\nPlug HackRF One via OTG or tap 'Sim'");
         tvOverlayHint.setTextColor(Color.parseColor("#6B7280"));
         tvOverlayHint.setGravity(Gravity.CENTER);
-        tvOverlayHint.setTextSize(13);
+        tvOverlayHint.setTextSize(12.5f);
         videoBox.addView(tvOverlayHint, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -371,16 +526,19 @@ public class MainActivity extends Activity {
         badgeBar.setOrientation(LinearLayout.HORIZONTAL);
         badgeBar.setPadding(dp(8), dp(8), dp(8), 0);
         badgeLock = makeBadge("NO LOCK");
-        badgeVsync = makeBadge("NO VSYNC");
+        badgeVsync = makeBadge("ROLL");
         badgeColour = makeBadge("GREY");
         badgeStd = makeBadge("AUTO");
+        badgeRec = makeBadge("REC");
+        badgeRec.setVisibility(View.GONE);
         badgeBar.addView(badgeLock);
         badgeBar.addView(badgeVsync);
         badgeBar.addView(badgeColour);
         badgeBar.addView(badgeStd);
+        badgeBar.addView(badgeRec);
         videoBox.addView(badgeBar, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
-        root.addView(videoBox);
+        rootLayout.addView(videoBox);
 
         // Telemetry line
         tvTelemetry = new TextView(this);
@@ -389,18 +547,26 @@ public class MainActivity extends Activity {
         tvTelemetry.setTextColor(Color.parseColor("#CBD5E1"));
         tvTelemetry.setBackground(roundBg(Color.parseColor("#161B24"), 6, Color.parseColor("#263042")));
         tvTelemetry.setPadding(dp(8), dp(6), dp(8), dp(6));
-        tvTelemetry.setText("FPS: 0.0 | Decode: 0 ms | USB: 0.0 MSPS | RMS: 0.0 | LNA 24 / VGA 24");
-        root.addView(tvTelemetry);
+        tvTelemetry.setText("FPS: 0.0 | Dec: 0 ms | USB: 0.0 MSPS | RMS: 0.0 | LNA 24 / VGA 24");
+        rootLayout.addView(tvTelemetry);
 
-        // Channel / Frequency card
-        LinearLayout tuneCard = new LinearLayout(this);
-        tuneCard.setOrientation(LinearLayout.VERTICAL);
-        tuneCard.setBackground(roundBg(Color.parseColor("#161B24"), 8, Color.parseColor("#263042")));
-        tuneCard.setPadding(dp(10), dp(8), dp(10), dp(8));
+        // RSSI 30s signal graph (for antenna pointing / DF)
+        rssiGraph = new RssiGraphView(this);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+        rlp.setMargins(0, dp(6), 0, 0);
+        rssiGraph.setLayoutParams(rlp);
+        rootLayout.addView(rssiGraph);
+
+        // Controls card
+        controlsSection = new LinearLayout(this);
+        controlsSection.setOrientation(LinearLayout.VERTICAL);
+        controlsSection.setBackground(roundBg(Color.parseColor("#161B24"), 8, Color.parseColor("#263042")));
+        controlsSection.setPadding(dp(10), dp(8), dp(10), dp(8));
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.setMargins(0, dp(8), 0, 0);
-        tuneCard.setLayoutParams(clp);
+        controlsSection.setLayoutParams(clp);
 
         LinearLayout chRow = new LinearLayout(this);
         chRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -409,9 +575,9 @@ public class MainActivity extends Activity {
         spBand.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
         spChannel = new Spinner(this);
         spChannel.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
-        chRow.addView(spBand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        chRow.addView(spChannel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
-        tuneCard.addView(chRow);
+        chRow.addView(spBand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f));
+        chRow.addView(spChannel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+        controlsSection.addView(chRow);
 
         LinearLayout freqRow = new LinearLayout(this);
         freqRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -420,44 +586,46 @@ public class MainActivity extends Activity {
         etFreq.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         etFreq.setTextColor(Color.WHITE);
         etFreq.setHintTextColor(Color.parseColor("#64748B"));
-        etFreq.setHint("MHz (e.g. 5806)");
-        etFreq.setText(String.format(Locale.US, "%.0f", freqMhz));
+        etFreq.setHint("MHz (1-6000)");
         Button btnTune = new Button(this);
         btnTune.setText("Tune");
         btnTune.setAllCaps(false);
         btnTune.setTextColor(Color.WHITE);
         btnTune.setBackground(roundBg(Color.parseColor("#334155"), 6, 0));
+        btnNight = new Button(this);
+        btnNight.setText("NVG");
+        btnNight.setAllCaps(false);
+        btnNight.setTextColor(Color.WHITE);
+        btnNight.setBackground(roundBg(Color.parseColor("#7F1D1D"), 6, 0));
         freqRow.addView(etFreq, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        LinearLayout.LayoutParams tbp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams tbp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tbp.setMarginStart(dp(6));
         freqRow.addView(btnTune, tbp);
-        tuneCard.addView(freqRow);
+        freqRow.addView(btnNight, tbp);
+        controlsSection.addView(freqRow);
 
         LinearLayout optRow = new LinearLayout(this);
         optRow.setOrientation(LinearLayout.HORIZONTAL);
         optRow.setPadding(0, dp(6), 0, 0);
         spRate = new Spinner(this);
-        spRate.setAdapter(makeDarkAdapter(java.util.Arrays.asList(SAMPLE_RATE_LABELS)));
+        spRate.setAdapter(makeDarkAdapter(Arrays.asList(SAMPLE_RATE_LABELS)));
         spRate.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
         spStd = new Spinner(this);
-        spStd.setAdapter(makeDarkAdapter(java.util.Arrays.asList(STD_LABELS)));
+        spStd.setAdapter(makeDarkAdapter(Arrays.asList(STD_LABELS)));
         spStd.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
-        cbColour = makeCheckBox("Colour", true, true);
+        cbColour = makeCheckBox("Colour", colourEnabled, true);
         optRow.addView(spRate, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         optRow.addView(spStd, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
         optRow.addView(cbColour, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        tuneCard.addView(optRow);
+        controlsSection.addView(optRow);
 
-        // Gain controls
         LinearLayout gainToggleRow = new LinearLayout(this);
         gainToggleRow.setOrientation(LinearLayout.HORIZONTAL);
-        gainToggleRow.setPadding(0, dp(4), 0, 0);
-        cbAutoGain = makeCheckBox("Auto Gain", true, true);
-        cbAmp = makeCheckBox("RF Amp (+14 dB)", false, true);
+        cbAutoGain = makeCheckBox("Auto Gain", autoGain, true);
+        cbAmp = makeCheckBox("RF Amp (+14 dB)", ampEnabled, true);
         gainToggleRow.addView(cbAutoGain, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         gainToggleRow.addView(cbAmp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        tuneCard.addView(gainToggleRow);
+        controlsSection.addView(gainToggleRow);
 
         LinearLayout picRow = new LinearLayout(this);
         picRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -465,7 +633,7 @@ public class MainActivity extends Activity {
         cbSmooth = makeCheckBox("Smooth Lines", smoothLinesEnabled, KepyurNative.AVAILABLE);
         picRow.addView(cbComb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         picRow.addView(cbSmooth, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        tuneCard.addView(picRow);
+        controlsSection.addView(picRow);
 
         LinearLayout lnaRow = new LinearLayout(this);
         lnaRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -473,14 +641,12 @@ public class MainActivity extends Activity {
         tvLnaVal = new TextView(this);
         tvLnaVal.setTextColor(Color.parseColor("#CBD5E1"));
         tvLnaVal.setTypeface(Typeface.MONOSPACE);
-        tvLnaVal.setText("LNA 24dB");
         tvLnaVal.setWidth(dp(76));
         sbLna = new SeekBar(this);
-        sbLna.setMax(5); // 0..40 step 8
-        sbLna.setProgress(3);
+        sbLna.setMax(5);
         lnaRow.addView(tvLnaVal);
         lnaRow.addView(sbLna, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        tuneCard.addView(lnaRow);
+        controlsSection.addView(lnaRow);
 
         LinearLayout vgaRow = new LinearLayout(this);
         vgaRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -488,59 +654,121 @@ public class MainActivity extends Activity {
         tvVgaVal = new TextView(this);
         tvVgaVal.setTextColor(Color.parseColor("#CBD5E1"));
         tvVgaVal.setTypeface(Typeface.MONOSPACE);
-        tvVgaVal.setText("VGA 24dB");
         tvVgaVal.setWidth(dp(76));
         sbVga = new SeekBar(this);
-        sbVga.setMax(31); // 0..62 step 2
-        sbVga.setProgress(12);
+        sbVga.setMax(31);
         vgaRow.addView(tvVgaVal);
         vgaRow.addView(sbVga, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        tuneCard.addView(vgaRow);
+        controlsSection.addView(vgaRow);
+        rootLayout.addView(controlsSection);
 
-        root.addView(tuneCard);
+        // Band Scanner card
+        scanSection = new LinearLayout(this);
+        scanSection.setOrientation(LinearLayout.VERTICAL);
+        scanSection.setBackground(roundBg(Color.parseColor("#161B24"), 8, Color.parseColor("#263042")));
+        scanSection.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.setMargins(0, dp(8), 0, 0);
+        scanSection.setLayoutParams(slp);
 
-        // Diagnostic log
-        TextView logTitle = new TextView(this);
-        logTitle.setText("Diagnostic Log");
-        logTitle.setTextColor(Color.parseColor("#9BA3B4"));
-        logTitle.setTextSize(12);
-        logTitle.setPadding(0, dp(10), 0, dp(4));
-        root.addView(logTitle);
+        LinearLayout scanRow = new LinearLayout(this);
+        scanRow.setOrientation(LinearLayout.HORIZONTAL);
+        spScanPreset = new Spinner(this);
+        spScanPreset.setAdapter(makeDarkAdapter(Channels.SCAN_PRESETS));
+        spScanPreset.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
+        btnScan = new Button(this);
+        btnScan.setText("Scan Band");
+        btnScan.setAllCaps(false);
+        btnScan.setTextColor(Color.WHITE);
+        btnScan.setBackground(roundBg(Color.parseColor("#0284C7"), 6, 0));
+        scanRow.addView(spScanPreset, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams scbp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scbp.setMarginStart(dp(6));
+        scanRow.addView(btnScan, scbp);
+        scanSection.addView(scanRow);
+
+        tvScanStatus = new TextView(this);
+        tvScanStatus.setText("Band scanner idle (sweeps & verifies analog FPV locks).");
+        tvScanStatus.setTextColor(Color.parseColor("#94A3B8"));
+        tvScanStatus.setTextSize(11.5f);
+        tvScanStatus.setPadding(0, dp(4), 0, dp(4));
+        scanSection.addView(tvScanStatus);
+
+        scanResultsBox = new LinearLayout(this);
+        scanResultsBox.setOrientation(LinearLayout.VERTICAL);
+        scanSection.addView(scanResultsBox);
+        rootLayout.addView(scanSection);
+
+        // OPSEC + Log section
+        logSection = new LinearLayout(this);
+        logSection.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout opsecRow = new LinearLayout(this);
+        opsecRow.setOrientation(LinearLayout.HORIZONTAL);
+        opsecRow.setPadding(0, dp(8), 0, dp(4));
+        cbPrivateStore = makeCheckBox("Private Store", privateCaptureStore, true);
+        Button btnEmcon = makeButton("EMCON Check", Color.parseColor("#334155"));
+        Button btnWipe = makeButton("Wipe Data", Color.parseColor("#991B1B"));
+        opsecRow.addView(cbPrivateStore, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
+        opsecRow.addView(btnEmcon);
+        opsecRow.addView(btnWipe);
+        logSection.addView(opsecRow);
 
         svLog = new ScrollView(this);
         svLog.setBackground(roundBg(Color.parseColor("#0B0E14"), 6, Color.parseColor("#263042")));
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(130));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(120));
         svLog.setLayoutParams(llp);
         tvLog = new TextView(this);
         tvLog.setTypeface(Typeface.MONOSPACE);
-        tvLog.setTextSize(10.5f);
+        tvLog.setTextSize(10f);
         tvLog.setTextColor(Color.parseColor("#94A3B8"));
         tvLog.setPadding(dp(8), dp(6), dp(8), dp(6));
         svLog.addView(tvLog);
-        root.addView(svLog);
+        logSection.addView(svLog);
+        rootLayout.addView(logSection);
 
         setContentView(rootScroll);
 
         // Listeners
+        videoBox.setOnClickListener(v -> toggleFullscreen());
+        btnNight.setOnClickListener(v -> {
+            nightMode = !nightMode;
+            savePrefs();
+            applyThemePalette();
+        });
+        btnEmcon.setOnClickListener(v -> showEmconDialog());
+        btnWipe.setOnClickListener(v -> confirmWipeCaptures());
+
+        cbPrivateStore.setOnCheckedChangeListener((b, checked) -> {
+            privateCaptureStore = checked;
+            savePrefs();
+            if (!recorder.isActive()) {
+                recorder = new VideoRecorder(this, privateCaptureStore);
+            }
+            log("Capture store: " + (checked ? "App-Private (hidden from gallery)" : "Movies/FPVViewer"));
+        });
+
         spBand.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                 Channels.Band band = Channels.BANDS.get(pos);
                 List<Channels.Channel> chs = Channels.forBand(band.code);
                 spChannel.setAdapter(makeDarkAdapter(chs));
-                if (band.code.equals("R") && chs.size() >= 5) {
-                    spChannel.setSelection(4); // R5 = 5806 MHz
+                int sel = 0;
+                for (int i = 0; i < chs.size(); i++) {
+                    if (Math.abs(chs.get(i).mhz - freqMhz) < 1.0) { sel = i; break; }
                 }
+                spChannel.setSelection(sel);
             }
             @Override public void onNothingSelected(AdapterView<?> p) {}
         });
 
         spChannel.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            boolean first = true;
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (suppressSpinnerEvents) return;
                 Channels.Channel ch = (Channels.Channel) spChannel.getSelectedItem();
                 if (ch == null) return;
-                if (first) { first = false; return; }
                 etFreq.setText(String.valueOf(ch.mhz));
                 applyFrequency(ch.mhz);
             }
@@ -551,29 +779,26 @@ public class MainActivity extends Activity {
             try {
                 double mhz = Double.parseDouble(etFreq.getText().toString().trim());
                 if (mhz < 1.0 || mhz > 6000.0) {
-                    toast("Frequency must be 1–6000 MHz");
+                    toast("Frequency must be 1-6000 MHz");
                     return;
                 }
                 applyFrequency(mhz);
             } catch (NumberFormatException e) {
-                toast("Enter a valid number (MHz)");
+                toast("Enter valid MHz");
             }
         });
 
         spRate.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            boolean first = true;
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-                if (first) { first = false; return; }
+                if (suppressSpinnerEvents) return;
                 sampleRateHz = SAMPLE_RATES[pos];
+                savePrefs();
                 cachedOffsetHz = null;
-                log("Sample rate set to " + (sampleRateHz / 1_000_000) + " MSPS");
+                log("Sample rate: " + (sampleRateHz / 1_000_000) + " MSPS");
                 if ("hackrf".equals(mode) && hackRf.isOpen()) {
                     new Thread(() -> {
-                        try {
-                            hackRf.setSampleRate(sampleRateHz);
-                        } catch (Exception e) {
-                            log("Error setting sample rate: " + e.getMessage());
-                        }
+                        try { hackRf.setSampleRate(sampleRateHz); }
+                        catch (Exception e) { log("Sample rate error: " + e.getMessage()); }
                     }).start();
                 } else if ("sim".equals(mode)) {
                     simSource = new SimSource(sampleRateHz);
@@ -584,38 +809,34 @@ public class MainActivity extends Activity {
 
         spStd.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (suppressSpinnerEvents) return;
                 stdSetting = STD_LABELS[pos];
                 stdResolved = "Auto".equals(stdSetting) ? null : stdSetting;
+                savePrefs();
             }
             @Override public void onNothingSelected(AdapterView<?> p) {}
         });
 
-        cbColour.setOnCheckedChangeListener((b, checked) -> colourEnabled = checked);
+        cbColour.setOnCheckedChangeListener((b, checked) -> { colourEnabled = checked; savePrefs(); });
         cbComb.setOnCheckedChangeListener((b, checked) -> {
             combEnabled = checked;
-            KepyurNative k = kepyurEngine;
-            if (k != null) {
-                log("Comb filter change applies on next start (kepyur pre-allocates line separator).");
-            }
+            savePrefs();
+            if (kepyurEngine != null) log("Comb filter applies on next start.");
         });
         cbSmooth.setOnCheckedChangeListener((b, checked) -> {
             smoothLinesEnabled = checked;
+            savePrefs();
             KepyurNative k = kepyurEngine;
-            if (k != null) {
-                k.setPictureOpts(combEnabled, smoothLinesEnabled, true);
-            }
+            if (k != null) k.setPictureOpts(combEnabled, smoothLinesEnabled, true);
         });
-        cbAutoGain.setOnCheckedChangeListener((b, checked) -> autoGain = checked);
+        cbAutoGain.setOnCheckedChangeListener((b, checked) -> { autoGain = checked; savePrefs(); });
         cbAmp.setOnCheckedChangeListener((b, checked) -> {
             ampEnabled = checked;
+            savePrefs();
             if ("hackrf".equals(mode) && hackRf.isOpen()) {
                 new Thread(() -> {
-                    try {
-                        hackRf.setAmpEnable(checked);
-                        log("RF Amp: " + (checked ? "ON" : "OFF"));
-                    } catch (Exception e) {
-                        log("Amp toggle error: " + e.getMessage());
-                    }
+                    try { hackRf.setAmpEnable(checked); log("RF Amp: " + (checked ? "ON" : "OFF")); }
+                    catch (Exception e) { log("Amp error: " + e.getMessage()); }
                 }).start();
             }
         });
@@ -627,7 +848,8 @@ public class MainActivity extends Activity {
                 if (fromUser) {
                     autoGain = false;
                     cbAutoGain.setChecked(false);
-                    lnaGain = val;
+                    synchronized (gainLock) { lnaGain = val; }
+                    savePrefs();
                     pushGainToHackRf();
                 }
             }
@@ -642,7 +864,8 @@ public class MainActivity extends Activity {
                 if (fromUser) {
                     autoGain = false;
                     cbAutoGain.setChecked(false);
-                    vgaGain = val;
+                    synchronized (gainLock) { vgaGain = val; }
+                    savePrefs();
                     pushGainToHackRf();
                 }
             }
@@ -652,18 +875,330 @@ public class MainActivity extends Activity {
 
         btnStartRf.setOnClickListener(v -> onStartHackRfClicked());
         btnStartSim.setOnClickListener(v -> startSim());
-        btnStop.setOnClickListener(v -> stopAll());
+        btnStop.setOnClickListener(v -> { userWantsHackRf = false; stopAll(); });
+        btnRec.setOnClickListener(v -> toggleRecording());
         btnSnapshot.setOnClickListener(v -> saveSnapshot());
+        btnScan.setOnClickListener(v -> toggleScan());
+    }
+
+    private void applySavedUiSelections() {
+        suppressSpinnerEvents = true;
+        etFreq.setText(String.format(Locale.US, "%.0f", freqMhz));
+        sbLna.setProgress(lnaGain / 8);
+        tvLnaVal.setText(String.format(Locale.US, "LNA %2ddB", lnaGain));
+        sbVga.setProgress(vgaGain / 2);
+        tvVgaVal.setText(String.format(Locale.US, "VGA %2ddB", vgaGain));
+        for (int i = 0; i < SAMPLE_RATES.length; i++) {
+            if (SAMPLE_RATES[i] == sampleRateHz) { spRate.setSelection(i); break; }
+        }
+        for (int i = 0; i < STD_LABELS.length; i++) {
+            if (STD_LABELS[i].equalsIgnoreCase(stdSetting)) { spStd.setSelection(i); break; }
+        }
+        Channels.Channel ch = Channels.nearest(freqMhz, 2.0);
+        if (ch != null) {
+            for (int i = 0; i < Channels.BANDS.size(); i++) {
+                if (Channels.BANDS.get(i).code.equals(ch.band)) {
+                    spBand.setSelection(i);
+                    break;
+                }
+            }
+        }
+        ui.postDelayed(() -> suppressSpinnerEvents = false, 350);
+    }
+
+    private void applyThemePalette() {
+        int bg = nightMode ? Color.parseColor("#080202") : Color.parseColor("#0F131A");
+        int card = nightMode ? Color.parseColor("#160505") : Color.parseColor("#161B24");
+        int border = nightMode ? Color.parseColor("#450A0A") : Color.parseColor("#263042");
+        int text = nightMode ? Color.parseColor("#FCA5A5") : Color.WHITE;
+        rootScroll.setBackgroundColor(bg);
+        tvTitle.setTextColor(text);
+        tvTelemetry.setBackground(roundBg(card, 6, border));
+        tvTelemetry.setTextColor(nightMode ? Color.parseColor("#FCA5A5") : Color.parseColor("#CBD5E1"));
+        controlsSection.setBackground(roundBg(card, 8, border));
+        scanSection.setBackground(roundBg(card, 8, border));
+        rssiGraph.setNightMode(nightMode);
+        btnNight.setText(nightMode ? "DAY" : "NVG");
+    }
+
+    private void toggleFullscreen() {
+        fullscreen = !fullscreen;
+        int vis = fullscreen ? View.GONE : View.VISIBLE;
+        headerSection.setVisibility(vis);
+        controlsSection.setVisibility(vis);
+        scanSection.setVisibility(vis);
+        logSection.setVisibility(vis);
+        LinearLayout.LayoutParams vlp = (LinearLayout.LayoutParams) videoBox.getLayoutParams();
+        vlp.height = fullscreen
+                ? Math.max(dp(360), getResources().getDisplayMetrics().heightPixels - dp(120))
+                : dp(250);
+        videoBox.setLayoutParams(vlp);
+        if (fullscreen) {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION);
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+        }
+    }
+
+    // --------------------------------------------------------- Health & OPSEC
+    private void updateHealthAndEmcon() {
+        boolean airplane = Settings.Global.getInt(getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0;
+        if (airplane) {
+            tvEmconStatus.setText("EMCON: PASSIVE (Airplane)");
+            tvEmconStatus.setTextColor(nightMode ? Color.parseColor("#FCA5A5") : Color.parseColor("#34D399"));
+        } else {
+            tvEmconStatus.setText("EMCON WARN: Phone TX ON");
+            tvEmconStatus.setTextColor(Color.parseColor("#FBBF24"));
+        }
+
+        Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (bat != null) {
+            int lvl = bat.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = bat.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+            batteryPct = (lvl >= 0 && scale > 0) ? (lvl * 100 / scale) : -1;
+            batteryTempC = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f;
+        }
+        thermalLabel = "OK";
+        if (Build.VERSION.SDK_INT >= 29) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                int st = pm.getCurrentThermalStatus();
+                if (st >= PowerManager.THERMAL_STATUS_SEVERE) {
+                    thermalLabel = "HOT!";
+                    if (colourEnabled && !thermalSteppedDown && !"idle".equals(mode)) {
+                        thermalSteppedDown = true;
+                        colourEnabled = false;
+                        cbColour.setChecked(false);
+                        log("THERMAL GUARD: stepped down to GREY to prevent throttling.");
+                    }
+                } else if (st >= PowerManager.THERMAL_STATUS_MODERATE) {
+                    thermalLabel = "WARM";
+                }
+            }
+        }
+        tvPowerStatus.setText(String.format(Locale.US, "BAT %d%% %.0fC [%s]",
+                batteryPct, batteryTempC, thermalLabel));
+        tvPowerStatus.setTextColor("HOT!".equals(thermalLabel) || (batteryPct >= 0 && batteryPct < 15)
+                ? Color.parseColor("#EF4444")
+                : (nightMode ? Color.parseColor("#FCA5A5") : Color.parseColor("#94A3B8")));
+    }
+
+    private void showEmconDialog() {
+        boolean airplane = Settings.Global.getInt(getContentResolver(), Settings.Global.AIRPLANE_MODE_ON, 0) != 0;
+        String msg = "HackRF is strictly RECEIVE-ONLY (never transmits).\n\n"
+                + "Phone EMCON Checklist:\n"
+                + (airplane ? "[OK] Airplane mode is ON\n" : "[!!] Airplane mode is OFF — cellular/Wi-Fi/BT may emit!\n")
+                + "• Verify Bluetooth & Wi-Fi are OFF\n"
+                + "• Use NVG mode at night to reduce screen signature\n"
+                + "• Use Private Store + Wipe Data for sensitive missions\n\n"
+                + "Session log:\n" + sessionLogger.getLogFile().getAbsolutePath();
+        new AlertDialog.Builder(this)
+                .setTitle("EMCON & Operational Status")
+                .setMessage(msg)
+                .setPositiveButton("OK", null)
+                .show();
+    }
+
+    private void confirmWipeCaptures() {
+        new AlertDialog.Builder(this)
+                .setTitle("Wipe Captures & Logs?")
+                .setMessage("Deletes all DVR videos, snapshots, JSON sidecars, and session logs stored in app directories.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Wipe All", (d, w) -> {
+                    if (recorder.isActive()) recorder.stop();
+                    int deleted = 0;
+                    deleted += deleteTree(new File(getFilesDir(), "captures"));
+                    File extMov = getExternalFilesDir(Environment.DIRECTORY_MOVIES);
+                    if (extMov != null) deleted += deleteTree(new File(extMov, "FPVViewer"));
+                    File extPic = getExternalFilesDir(Environment.DIRECTORY_PICTURES);
+                    if (extPic != null) deleted += deleteTree(new File(extPic, "FPVViewer"));
+                    sessionLogger.clear();
+                    logBuf.setLength(0);
+                    tvLog.setText("");
+                    toast("Wiped " + deleted + " file(s) & logs");
+                })
+                .show();
+    }
+
+    private int deleteTree(File dir) {
+        if (dir == null || !dir.exists()) return 0;
+        int n = 0;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isDirectory()) n += deleteTree(f);
+                else if (f.delete()) n++;
+            }
+        }
+        return n;
+    }
+
+    // --------------------------------------------------------- Band Scanner
+    private void toggleScan() {
+        if ("scanning".equals(mode)) {
+            if (activeScanner != null) activeScanner.cancel();
+            return;
+        }
+        userWantsHackRf = false;
+        stopAll();
+        Channels.ScanPreset preset = (Channels.ScanPreset) spScanPreset.getSelectedItem();
+        if (preset == null) return;
+
+        UsbDevice dev = hackRf.findDevice();
+        final boolean simMode = (dev == null);
+        if (!simMode && !hackRf.hasPermission(dev)) {
+            log("Grant USB permission first, then tap Scan Band.");
+            hackRf.requestPermission(this, dev);
+            return;
+        }
+
+        mode = "scanning";
+        btnScan.setText("Cancel");
+        btnStartRf.setEnabled(false);
+        btnStartSim.setEnabled(false);
+        scanResultsBox.removeAllViews();
+        tvScanStatus.setText((simMode ? "[SIM] " : "") + "Starting scan: " + preset.label);
+        log("Starting band scan: " + preset.label + (simMode ? " (simulator)" : ""));
+
+        activeScanner = new BandScanner();
+        new Thread(() -> {
+            try {
+                if (!simMode) hackRf.open(dev);
+                activeScanner.run(hackRf, preset, simMode, new BandScanner.Callback() {
+                    @Override public void onProgress(String msg, int step, int total) {
+                        ui.post(() -> tvScanStatus.setText(msg));
+                    }
+
+                    @Override public void onHit(BandScanner.Hit hit) {
+                        ui.post(() -> addScanHitRow(hit));
+                    }
+
+                    @Override public void onComplete(List<BandScanner.Hit> hits) {
+                        if (!simMode) hackRf.close();
+                        int analogCnt = 0;
+                        for (BandScanner.Hit h : hits) if (h.analog) analogCnt++;
+                        final int ac = analogCnt;
+                        final int tot = hits.size();
+                        ui.post(() -> {
+                            mode = "idle";
+                            btnScan.setText("Scan Band");
+                            btnStartRf.setEnabled(true);
+                            btnStartSim.setEnabled(true);
+                            tvScanStatus.setText("Scan complete: " + ac + " analog FPV signal(s) / " + tot + " peak(s). Tap a hit to watch.");
+                            log("Scan complete: " + ac + " analog / " + tot + " peaks.");
+                            updateDeviceBanner();
+                        });
+                    }
+
+                    @Override public void onError(String error) {
+                        if (!simMode) hackRf.close();
+                        ui.post(() -> {
+                            mode = "idle";
+                            btnScan.setText("Scan Band");
+                            btnStartRf.setEnabled(true);
+                            btnStartSim.setEnabled(true);
+                            tvScanStatus.setText("Scan error: " + error);
+                            log("Scan error: " + error);
+                            updateDeviceBanner();
+                        });
+                    }
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    mode = "idle";
+                    btnScan.setText("Scan Band");
+                    btnStartRf.setEnabled(true);
+                    btnStartSim.setEnabled(true);
+                    tvScanStatus.setText("Scan failed: " + e.getMessage());
+                    log("Scan failed: " + e.getMessage());
+                });
+            }
+        }, "fpv-scanner").start();
+    }
+
+    private void addScanHitRow(BandScanner.Hit hit) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(roundBg(hit.analog ? Color.parseColor("#112A1F") : Color.parseColor("#1E2430"),
+                6, hit.analog ? Color.parseColor("#34D399") : Color.parseColor("#334155")));
+        row.setPadding(dp(8), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(4), 0, 0);
+        row.setLayoutParams(lp);
+
+        if (hit.thumbnail != null) {
+            ImageView iv = new ImageView(this);
+            iv.setImageBitmap(hit.thumbnail);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(72), dp(54));
+            ilp.setMarginEnd(dp(8));
+            row.addView(iv, ilp);
+        }
+
+        TextView tv = new TextView(this);
+        tv.setText(hit.summary());
+        tv.setTextColor(hit.analog ? Color.parseColor("#D1FAE5") : Color.parseColor("#94A3B8"));
+        tv.setTextSize(12);
+        tv.setTypeface(Typeface.MONOSPACE);
+        row.addView(tv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        row.setOnClickListener(v -> {
+            etFreq.setText(String.format(Locale.US, "%.0f", hit.tuneMhz));
+            applyFrequency(hit.tuneMhz);
+            if (hackRf.findDevice() != null) onStartHackRfClicked();
+            else startSim();
+        });
+        scanResultsBox.addView(row);
+    }
+
+    // --------------------------------------------------------- Recording (DVR)
+    private void toggleRecording() {
+        if (recorder.isActive()) {
+            long frames = recorder.getFramesWritten();
+            String name = recorder.getCurrentFileName();
+            recorder.stop();
+            btnRec.setText("REC");
+            btnRec.setBackground(roundBg(Color.parseColor("#7C3AED"), 8, 0));
+            badgeRec.setVisibility(View.GONE);
+            log("DVR stopped: " + name + " (" + frames + " frames)");
+            toast("Saved " + name);
+            return;
+        }
+        if ("idle".equals(mode) || "scanning".equals(mode)) {
+            toast("Start HackRF or Sim before recording");
+            return;
+        }
+        try {
+            Channels.Channel ch = Channels.nearest(freqMhz, 2.0);
+            recorder.start(freqMhz, ch != null ? ch.name : null);
+            btnRec.setText("STOP");
+            btnRec.setBackground(roundBg(Color.parseColor("#B91C1C"), 8, 0));
+            badgeRec.setVisibility(View.VISIBLE);
+            setBadge(badgeRec, "REC 00:00", false, true);
+            log("DVR started -> " + recorder.getOutputDir().getAbsolutePath() + "/" + recorder.getCurrentFileName());
+            FpvForegroundService.startOrUpdate(this,
+                    String.format(Locale.US, "REC %.0f MHz", freqMhz));
+        } catch (Exception e) {
+            log("DVR start failed: " + e.getMessage());
+            toast("DVR error: " + e.getMessage());
+        }
     }
 
     // --------------------------------------------------------- Control actions
     private void onStartHackRfClicked() {
         stopAll();
+        userWantsHackRf = true;
+        reconnectBackoffMs = 1000;
         UsbDevice dev = hackRf.findDevice();
         if (dev == null) {
-            log("No HackRF One found via USB OTG. Check cable/adapter/power.");
-            toast("No HackRF detected");
+            log("No HackRF found via USB OTG. Watchdog armed — plug in HackRF to auto-start.");
+            toast("No HackRF detected (auto-start armed)");
             updateDeviceBanner();
+            scheduleReconnect();
             return;
         }
         if (!hackRf.hasPermission(dev)) {
@@ -672,6 +1207,14 @@ public class MainActivity extends Activity {
             return;
         }
         startHackRfInternal(dev);
+    }
+
+    private void scheduleReconnect() {
+        ui.removeCallbacks(reconnectRunnable);
+        if (!userWantsHackRf) return;
+        int delay = reconnectBackoffMs;
+        reconnectBackoffMs = Math.min(8000, reconnectBackoffMs * 2);
+        ui.postDelayed(reconnectRunnable, delay);
     }
 
     private int currentStdForce() {
@@ -689,15 +1232,17 @@ public class MainActivity extends Activity {
     private void stopNativeEngine() {
         KepyurNative k = kepyurEngine;
         kepyurEngine = null;
-        if (k != null) {
-            k.close();
-        }
+        if (k != null) k.close();
     }
 
     private void startHackRfInternal(UsbDevice dev) {
+        ui.removeCallbacks(reconnectRunnable);
         mode = "hackrf";
+        reconnectBackoffMs = 1000;
         setRunningUi(true);
         resetDecoderState();
+        FpvForegroundService.startOrUpdate(this, String.format(Locale.US, "RX %.0f MHz", freqMhz));
+
         final boolean useNative = KepyurNative.AVAILABLE;
         final int sr = sampleRateHz;
         if (useNative) {
@@ -709,26 +1254,20 @@ public class MainActivity extends Activity {
 
         new Thread(() -> {
             try {
-                log("Opening " + dev.getDeviceName() + " (VID=" + dev.getVendorId() + " PID=" + dev.getProductId() + ")...");
+                log("Opening " + dev.getDeviceName() + "...");
                 hackRf.open(dev);
                 log("Connected: " + hackRf.boardName + " | FW: " + hackRf.firmwareVersion);
-                if (!hackRf.serialNumber.isEmpty()) {
-                    log("Serial: " + hackRf.serialNumber);
-                }
                 long fHz = Math.round(freqMhz * 1_000_000.0);
                 hackRf.setSampleRate(sr);
                 hackRf.setFrequency(fHz);
                 hackRf.setLnaGain(lnaGain);
                 hackRf.setVgaGain(vgaGain);
                 hackRf.setAmpEnable(ampEnabled);
-                log(String.format(Locale.US, "Tuned %.1f MHz @ %d MSPS (LNA %d, VGA %d). Streaming RX (%s)...",
+                log(String.format(Locale.US, "Tuned %.1f MHz @ %d MSPS (LNA %d, VGA %d) [%s]",
                         freqMhz, sr / 1_000_000, lnaGain, vgaGain, useNative ? "kepyur C++" : "Java"));
-
                 ui.post(this::updateDeviceBanner);
 
-                // Accumulate ~42 ms (~2.1 PAL fields) per decode window (Java fallback)
-                final int windowBytes = Math.max(HackRfUsb.BULK_CHUNK_BYTES,
-                        ((int) (sr * 0.042)) * 2);
+                final int windowBytes = Math.max(HackRfUsb.BULK_CHUNK_BYTES, ((int) (sr * 0.042)) * 2);
                 synchronized (windowLock) {
                     captureAccum = new byte[windowBytes];
                     capturePos = 0;
@@ -741,9 +1280,7 @@ public class MainActivity extends Activity {
                     public void onSamples(byte[] iqBytes, int length) {
                         if (useNative) {
                             KepyurNative k = kepyurEngine;
-                            if (k != null) {
-                                k.feedIq(iqBytes, length);
-                            }
+                            if (k != null) k.feedIq(iqBytes, length);
                             return;
                         }
                         synchronized (windowLock) {
@@ -758,11 +1295,8 @@ public class MainActivity extends Activity {
                                 capturePos += copy;
                                 off += copy;
                                 if (capturePos >= windowBytes) {
-                                    // Zero-copy swap with readyWindow (drop unread old frame so USB never blocks)
                                     byte[] tmp = readyWindow;
-                                    if (tmp == null || tmp.length != windowBytes) {
-                                        tmp = new byte[windowBytes];
-                                    }
+                                    if (tmp == null || tmp.length != windowBytes) tmp = new byte[windowBytes];
                                     readyWindow = captureAccum;
                                     captureAccum = tmp;
                                     readyWindowLen = windowBytes;
@@ -779,22 +1313,26 @@ public class MainActivity extends Activity {
                     public void onError(String message) {
                         log("USB RX ERROR: " + message);
                         ui.post(() -> {
-                            toast(message);
-                            stopAll();
+                            stopStreamKeepIntent();
+                            if (userWantsHackRf) {
+                                log("Watchdog: retrying HackRF in " + (reconnectBackoffMs / 1000) + "s...");
+                                scheduleReconnect();
+                            }
                         });
                     }
                 });
             } catch (Exception e) {
-                log("HackRF start failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                log("HackRF start failed: " + e.getMessage());
                 ui.post(() -> {
-                    toast("HackRF error: " + e.getMessage());
-                    stopAll();
+                    stopStreamKeepIntent();
+                    if (userWantsHackRf) scheduleReconnect();
                 });
             }
         }, "hackrf-init").start();
     }
 
     private void startSim() {
+        userWantsHackRf = false;
         stopAll();
         mode = "sim";
         setRunningUi(true);
@@ -802,7 +1340,7 @@ public class MainActivity extends Activity {
         final boolean useNative = KepyurNative.AVAILABLE;
         final int sr = sampleRateHz;
         simSource = new SimSource(sr, 4.0e6, useNative ? 1.0e6 : 0.0);
-        log("Starting REAL DSP simulator (" + (sr / 1_000_000) + " MSPS PAL colour bars, "
+        log("Starting REAL DSP simulator (" + (sr / 1_000_000) + " MSPS PAL, "
                 + (useNative ? "kepyur C++" : "Java") + ")...");
         if (useNative) {
             startNativeEngine(sr);
@@ -811,29 +1349,27 @@ public class MainActivity extends Activity {
             startDecodeWorker();
         }
 
-        final Thread simThread = new Thread(() -> {
+        new Thread(() -> {
             if (useNative) {
-                int chunkSamples = 32768; // ~1.6 ms chunk at 20 MSPS
+                int chunkSamples = 32768;
                 byte[] buf = new byte[chunkSamples * 2];
                 long startNs = System.nanoTime();
-                long pushedSamples = 0;
+                long pushed = 0;
                 while ("sim".equals(mode) && workerRunning.get()) {
                     SimSource s = simSource;
                     KepyurNative k = kepyurEngine;
                     if (s == null || k == null) break;
                     s.capture(buf, chunkSamples, 3.0);
                     k.feedIq(buf, buf.length);
-                    pushedSamples += chunkSamples;
-                    double targetS = (double) pushedSamples / sr;
-                    double elapsedS = (System.nanoTime() - startNs) * 1e-9;
-                    long sleepMs = Math.round((targetS - elapsedS) * 1000.0);
+                    pushed += chunkSamples;
+                    long sleepMs = Math.round(((double) pushed / sr - (System.nanoTime() - startNs) * 1e-9) * 1000.0);
                     if (sleepMs > 0) {
                         try { Thread.sleep(Math.min(sleepMs, 5)); } catch (InterruptedException e) { break; }
                     }
                 }
                 return;
             }
-            int nSamples = (int) (sr * 0.042); // 42 ms = 2.1 PAL fields
+            int nSamples = (int) (sr * 0.042);
             byte[] bufA = new byte[nSamples * 2];
             long startNs = System.nanoTime();
             long pushed = 0;
@@ -843,9 +1379,7 @@ public class MainActivity extends Activity {
                 s.capture(bufA, nSamples, 3.0);
                 synchronized (windowLock) {
                     byte[] tmp = readyWindow;
-                    if (tmp == null || tmp.length != bufA.length) {
-                        tmp = new byte[bufA.length];
-                    }
+                    if (tmp == null || tmp.length != bufA.length) tmp = new byte[bufA.length];
                     readyWindow = bufA;
                     bufA = tmp;
                     readyWindowLen = readyWindow.length;
@@ -854,42 +1388,43 @@ public class MainActivity extends Activity {
                     windowLock.notify();
                 }
                 pushed += nSamples;
-                // Pace gently to ~25 fps max so simulator doesn't starve decoder CPU
-                double targetS = (double) pushed / sr;
-                double elapsedS = (System.nanoTime() - startNs) * 1e-9;
-                long sleepMs = Math.round((targetS - elapsedS) * 1000.0);
+                long sleepMs = Math.round(((double) pushed / sr - (System.nanoTime() - startNs) * 1e-9) * 1000.0);
                 if (sleepMs > 2) {
-                    try {
-                        Thread.sleep(Math.min(sleepMs, 15));
-                    } catch (InterruptedException e) {
-                        break;
-                    }
+                    try { Thread.sleep(Math.min(sleepMs, 15)); } catch (InterruptedException e) { break; }
                 }
             }
-        }, "sim-source");
-        simThread.start();
+        }, "sim-source").start();
     }
 
-    private void stopAll() {
+    private void stopStreamKeepIntent() {
         mode = "idle";
         workerRunning.set(false);
-        synchronized (windowLock) {
-            windowLock.notifyAll();
-        }
+        synchronized (windowLock) { windowLock.notifyAll(); }
         for (Thread t : workerThreads) {
             if (t != null) {
-                try {
-                    t.join(1000);
-                } catch (InterruptedException ignored) {}
+                try { t.join(1000); } catch (InterruptedException ignored) {}
             }
         }
         workerThreads = new Thread[0];
         stopNativeEngine();
+        if (recorder != null && recorder.isActive()) {
+            recorder.stop();
+            btnRec.setText("REC");
+            btnRec.setBackground(roundBg(Color.parseColor("#7C3AED"), 8, 0));
+            badgeRec.setVisibility(View.GONE);
+        }
         new Thread(() -> {
             hackRf.close();
             ui.post(this::updateDeviceBanner);
         }, "hackrf-close").start();
         setRunningUi(false);
+    }
+
+    private void stopAll() {
+        ui.removeCallbacks(reconnectRunnable);
+        if (activeScanner != null) activeScanner.cancel();
+        stopStreamKeepIntent();
+        FpvForegroundService.stop(this);
     }
 
     private void resetDecoderState() {
@@ -903,65 +1438,68 @@ public class MainActivity extends Activity {
         lastPublishedSeq = -1;
         boundBitmap = null;
         lastHudUpdateMs = 0;
+        lastRssiUpdateMs = 0;
+        thermalSteppedDown = false;
         fpsWinStartMs = System.currentTimeMillis();
         fpsFrames = 0;
         currentFps = 0.0;
+        rssiGraph.reset();
     }
 
     private void applyFrequency(double mhz) {
         freqMhz = mhz;
+        savePrefs();
         cachedOffsetHz = null;
         Channels.Channel ch = Channels.nearest(mhz, 1.0);
-        log("Tuning to " + String.format(Locale.US, "%.1f MHz", mhz)
-                + (ch != null ? " (" + ch.name + ")" : ""));
+        log("Tuning " + String.format(Locale.US, "%.1f MHz", mhz) + (ch != null ? " (" + ch.name + ")" : ""));
         if ("hackrf".equals(mode) && hackRf.isOpen()) {
+            FpvForegroundService.startOrUpdate(this,
+                    String.format(Locale.US, "%s %.0f MHz", recorder.isActive() ? "REC" : "RX", mhz));
             final long fHz = Math.round(mhz * 1_000_000.0);
             KepyurNative k = kepyurEngine;
-            if (k != null) {
-                k.setShift(0.0, true);
-            }
+            if (k != null) k.setShift(0.0, true);
             new Thread(() -> {
-                try {
-                    hackRf.setFrequency(fHz);
-                } catch (Exception e) {
-                    log("Tune failed: " + e.getMessage());
-                }
+                try { hackRf.setFrequency(fHz); }
+                catch (Exception e) { log("Tune failed: " + e.getMessage()); }
             }).start();
         }
     }
 
     private void pushGainToHackRf() {
         if ("hackrf".equals(mode) && hackRf.isOpen()) {
-            final int lna = lnaGain;
-            final int vga = vgaGain;
+            final int lna, vga;
+            synchronized (gainLock) { lna = lnaGain; vga = vgaGain; }
             new Thread(() -> {
-                try {
-                    hackRf.setLnaGain(lna);
-                    hackRf.setVgaGain(vga);
-                } catch (Exception e) {
-                    log("Gain error: " + e.getMessage());
-                }
+                try { hackRf.setLnaGain(lna); hackRf.setVgaGain(vga); }
+                catch (Exception e) { log("Gain error: " + e.getMessage()); }
             }).start();
         }
     }
 
+    /** Single-owner synchronized auto-gain with 250 ms hysteresis (no dual-thread oscillation). */
     private void stepAutoGain(double rms, double clipFrac) {
-        int oldLna = lnaGain, oldVga = vgaGain;
-        if (clipFrac > CLIP_LIMIT || rms > TARGET_RMS_MAX) {
-            if (vgaGain > 6) vgaGain -= 6;
-            else if (lnaGain > 0) { lnaGain -= 8; vgaGain = 24; }
-        } else if (rms < TARGET_RMS_MIN) {
-            if (vgaGain < 46) vgaGain += 6;
-            else if (lnaGain < 40) { lnaGain += 8; vgaGain = 30; }
+        final int nl, nv;
+        synchronized (gainLock) {
+            long now = System.currentTimeMillis();
+            if (now - lastGainStepMs < 250) return;
+            int oldLna = lnaGain, oldVga = vgaGain;
+            if (clipFrac > CLIP_LIMIT || rms > TARGET_RMS_MAX) {
+                if (vgaGain > 6) vgaGain -= 6;
+                else if (lnaGain > 0) { lnaGain -= 8; vgaGain = 24; }
+            } else if (rms < TARGET_RMS_MIN) {
+                if (vgaGain < 46) vgaGain += 6;
+                else if (lnaGain < 40) { lnaGain += 8; vgaGain = 30; }
+            }
+            if (lnaGain == oldLna && vgaGain == oldVga) return;
+            lastGainStepMs = now;
+            nl = lnaGain;
+            nv = vgaGain;
         }
-        if (lnaGain != oldLna || vgaGain != oldVga) {
-            final int nl = lnaGain, nv = vgaGain;
-            pushGainToHackRf();
-            ui.post(() -> {
-                sbLna.setProgress(nl / 8);
-                sbVga.setProgress(nv / 2);
-            });
-        }
+        pushGainToHackRf();
+        ui.post(() -> {
+            sbLna.setProgress(nl / 8);
+            sbVga.setProgress(nv / 2);
+        });
     }
 
     // --------------------------------------------------------- Native kepyur poller
@@ -971,7 +1509,6 @@ public class MainActivity extends Activity {
             java.nio.ByteBuffer rgbaBuf = java.nio.ByteBuffer.allocateDirect(720 * 576 * 4);
             int[] meta = new int[12];
             int lastFrameSeq = -1;
-            long lastGainStepMs = 0;
 
             while (workerRunning.get()) {
                 KepyurNative k = kepyurEngine;
@@ -996,7 +1533,8 @@ public class MainActivity extends Activity {
                     final double rms = meta[10] / 10.0;
                     final double clipFrac = meta[11] / 10000.0;
 
-                    if (fSeq != lastFrameSeq) {
+                    boolean newFullFrame = (fSeq != lastFrameSeq);
+                    if (newFullFrame) {
                         lastFrameSeq = fSeq;
                         fpsFrames++;
                     }
@@ -1006,10 +1544,7 @@ public class MainActivity extends Activity {
                         fpsFrames = 0;
                         fpsWinStartMs = nowMs;
                     }
-                    if ("hackrf".equals(mode) && autoGain && nowMs - lastGainStepMs > 250) {
-                        lastGainStepMs = nowMs;
-                        stepAutoGain(rms, clipFrac);
-                    }
+                    if ("hackrf".equals(mode) && autoGain) stepAutoGain(rms, clipFrac);
 
                     rgbaBuf.rewind();
                     Bitmap bmp;
@@ -1021,10 +1556,17 @@ public class MainActivity extends Activity {
                         }
                         lastBitmap.copyPixelsFromBuffer(rgbaBuf);
                         bmp = lastBitmap;
+                        if (newFullFrame && recorder.isActive()) {
+                            String osd = String.format(Locale.US, "%.0fMHz %s SNR:%.0f RMS:%.0f",
+                                    freqMhz, stdName, snr, rms);
+                            recorder.pushFrame(bmp, osd);
+                        }
                     }
 
                     final boolean updateHud = (nowMs - lastHudUpdateMs >= 200);
                     if (updateHud) lastHudUpdateMs = nowMs;
+                    final boolean updateRssi = (nowMs - lastRssiUpdateMs >= 250);
+                    if (updateRssi) lastRssiUpdateMs = nowMs;
                     final Bitmap fBmp = bmp;
                     final double fFps = currentFps;
                     final double msps = "hackrf".equals(mode) ? hackRf.measuredMsps : sampleRateHz / 1e6;
@@ -1038,11 +1580,13 @@ public class MainActivity extends Activity {
                         } else {
                             ivVideo.invalidate();
                         }
+                        if (updateRssi) rssiGraph.pushSample((float) rms);
                         if (updateHud) {
                             setBadge(badgeLock, locked ? "LOCK" : "ACQ", locked, !locked);
                             setBadge(badgeVsync, String.format(Locale.US, "%.0f%%", lockPct), locked && lockPct > 60, !locked);
                             setBadge(badgeColour, colourOk ? "COLOUR" : "GREY", colourOk, !colourOk && locked);
                             setBadge(badgeStd, stdName, locked, false);
+                            updateRecBadge();
                             tvTelemetry.setText(String.format(Locale.US,
                                     "FPS: %.1f | USB: %.1f MSPS | SNR: %.1f | %.2f us | Off: %+.2f MHz | RMS: %.1f | LNA %d / VGA %d | Drp: %d",
                                     fFps, msps, snr, lineUs, shiftMhz, rms, lnaGain, vgaGain, dropped));
@@ -1074,16 +1618,12 @@ public class MainActivity extends Activity {
                     long mySeq;
                     synchronized (windowLock) {
                         while (readyWindowLen == 0 && workerRunning.get()) {
-                            try {
-                                windowLock.wait(250);
-                            } catch (InterruptedException e) {
-                                return;
-                            }
+                            try { windowLock.wait(250); } catch (InterruptedException e) { return; }
                         }
                         if (!workerRunning.get() || readyWindowLen == 0) continue;
-                        // Zero-copy swap of buffer reference!
                         byte[] grabbed = readyWindow;
-                        readyWindow = (localBuf != null && localBuf.length == grabbed.length) ? localBuf : new byte[grabbed.length];
+                        readyWindow = (localBuf != null && localBuf.length == grabbed.length)
+                                ? localBuf : new byte[grabbed.length];
                         localBuf = grabbed;
                         len = readyWindowLen;
                         fs = readyWindowFs;
@@ -1091,13 +1631,11 @@ public class MainActivity extends Activity {
                         readyWindowLen = 0;
                     }
 
-                    int cyc;
                     boolean remeasure;
-                    Double useOff;
-                    Double sLo, sHi;
+                    Double useOff, sLo, sHi;
                     String useStd;
                     synchronized (windowLock) {
-                        cyc = frameCycles++;
+                        int cyc = frameCycles++;
                         remeasure = (cachedOffsetHz == null) || (cyc % 40 == 0);
                         useOff = remeasure ? null : cachedOffsetHz;
                         sLo = smoothLo;
@@ -1116,9 +1654,7 @@ public class MainActivity extends Activity {
                         }
                     }
                     synchronized (windowLock) {
-                        if (remeasure && res.locked) {
-                            cachedOffsetHz = res.offsetHz;
-                        }
+                        if (remeasure && res.locked) cachedOffsetHz = res.offsetHz;
                         if (res.vsyncFound) {
                             if (smoothLo == null) {
                                 smoothLo = res.normLo;
@@ -1129,18 +1665,13 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
-                    if ("hackrf".equals(mode) && autoGain) {
-                        stepAutoGain(res.rms, res.clipFraction);
-                    }
+                    if ("hackrf".equals(mode) && autoGain) stepAutoGain(res.rms, res.clipFraction);
 
                     Bitmap bmp;
-                    boolean updateHud;
-                    long nowMs;
+                    boolean updateHud, updateRssi;
                     double fFps;
                     synchronized (bmpLock) {
-                        if (mySeq <= lastPublishedSeq) {
-                            continue; // drop out-of-order older frame
-                        }
+                        if (mySeq <= lastPublishedSeq) continue;
                         lastPublishedSeq = mySeq;
                         if (lastBitmap == null || lastBmpW != res.width || lastBmpH != res.height) {
                             lastBitmap = Bitmap.createBitmap(res.width, res.height, Bitmap.Config.ARGB_8888);
@@ -1149,8 +1680,13 @@ public class MainActivity extends Activity {
                         }
                         lastBitmap.setPixels(res.argb, 0, res.width, 0, 0, res.width, res.height);
                         bmp = lastBitmap;
+                        if (recorder.isActive()) {
+                            String osd = String.format(Locale.US, "%.0fMHz %s RMS:%.0f",
+                                    freqMhz, res.standard, res.rms);
+                            recorder.pushFrame(bmp, osd);
+                        }
                         fpsFrames++;
-                        nowMs = System.currentTimeMillis();
+                        long nowMs = System.currentTimeMillis();
                         if (nowMs - fpsWinStartMs >= 1000) {
                             currentFps = fpsFrames * 1000.0 / Math.max(1, nowMs - fpsWinStartMs);
                             fpsFrames = 0;
@@ -1159,6 +1695,8 @@ public class MainActivity extends Activity {
                         fFps = currentFps;
                         updateHud = (nowMs - lastHudUpdateMs >= 200);
                         if (updateHud) lastHudUpdateMs = nowMs;
+                        updateRssi = (nowMs - lastRssiUpdateMs >= 250);
+                        if (updateRssi) lastRssiUpdateMs = nowMs;
                     }
 
                     final AnalogVideoDecoder.Result fRes = res;
@@ -1173,11 +1711,13 @@ public class MainActivity extends Activity {
                         } else {
                             ivVideo.invalidate();
                         }
+                        if (updateRssi) rssiGraph.pushSample((float) fRes.rms);
                         if (updateHud) {
                             setBadge(badgeLock, fRes.locked ? "LOCK" : "NO LOCK", fRes.locked, false);
                             setBadge(badgeVsync, fRes.vsyncFound ? "VSYNC" : "ROLL", fRes.vsyncFound, false);
                             setBadge(badgeColour, fRes.colourOk ? "COLOUR" : "GREY", fRes.colourOk, !fRes.colourOk && fRes.locked);
                             setBadge(badgeStd, fRes.standard, fRes.locked, false);
+                            updateRecBadge();
                             tvTelemetry.setText(String.format(Locale.US,
                                     "FPS: %.1f | Dec: %d ms | USB: %.1f MSPS | RMS: %.1f | Off: %+.2f MHz | LNA %d / VGA %d",
                                     fFps, fRes.decodeMs, msps, fRes.rms, fRes.offsetHz / 1e6, lnaGain, vgaGain));
@@ -1191,6 +1731,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void updateRecBadge() {
+        if (recorder != null && recorder.isActive()) {
+            long s = recorder.getElapsedSec();
+            badgeRec.setVisibility(View.VISIBLE);
+            setBadge(badgeRec, String.format(Locale.US, "REC %02d:%02d", s / 60, s % 60), false, true);
+        } else {
+            badgeRec.setVisibility(View.GONE);
+        }
+    }
+
     private void setRunningUi(boolean running) {
         if (running) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -1201,22 +1751,25 @@ public class MainActivity extends Activity {
         btnStartRf.setEnabled(!running);
         btnStartSim.setEnabled(!running);
         btnStop.setEnabled(running);
+        btnScan.setEnabled(!running);
     }
 
     private void updateDeviceBanner() {
         if (hackRf.isOpen()) {
             tvDeviceStatus.setText("Connected: " + hackRf.boardName
                     + (hackRf.firmwareVersion.isEmpty() ? "" : " (FW " + hackRf.firmwareVersion + ")"));
-            tvDeviceStatus.setTextColor(Color.parseColor("#34D399"));
+            tvDeviceStatus.setTextColor(nightMode ? Color.parseColor("#FCA5A5") : Color.parseColor("#34D399"));
             return;
         }
         UsbDevice dev = hackRf.findDevice();
         if (dev != null) {
             boolean perm = hackRf.hasPermission(dev);
-            tvDeviceStatus.setText("Detected HackRF One" + (perm ? " (permission OK)" : " (tap Start to grant USB permission)"));
+            tvDeviceStatus.setText("Detected HackRF" + (perm ? " (ready)" : " (tap Start RF for USB permission)"));
             tvDeviceStatus.setTextColor(Color.parseColor("#FBBF24"));
         } else {
-            tvDeviceStatus.setText("No HackRF detected via USB OTG");
+            tvDeviceStatus.setText(userWantsHackRf
+                    ? "Watchdog waiting for HackRF USB OTG..."
+                    : "No HackRF detected via USB OTG");
             tvDeviceStatus.setTextColor(Color.parseColor("#9BA3B4"));
         }
     }
@@ -1228,12 +1781,43 @@ public class MainActivity extends Activity {
                 toast("No frame to save yet");
                 return;
             }
-            copy = lastBitmap.copy(Bitmap.Config.ARGB_8888, false);
+            copy = lastBitmap.copy(Bitmap.Config.ARGB_8888, true);
         }
-        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-        String name = String.format(Locale.US, "fpv_%s_%.0fMHz.png", stamp, freqMhz);
+        SimpleDateFormat utc = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss'Z'", Locale.US);
+        utc.setTimeZone(TimeZone.getTimeZone("UTC"));
+        SimpleDateFormat fnFmt = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US);
+        fnFmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        String utcStr = utc.format(new Date());
+
+        // Burn compact tactical UTC + frequency stamp onto snapshot
+        Canvas c = new Canvas(copy);
+        Paint bg = new Paint(); bg.setColor(0xAA000000);
+        Paint tx = new Paint(); tx.setColor(Color.WHITE); tx.setTypeface(Typeface.MONOSPACE);
+        tx.setTextSize(Math.max(12f, copy.getHeight() * 0.045f)); tx.setAntiAlias(true);
+        int barH = Math.round(tx.getTextSize() + 8);
+        c.drawRect(0, copy.getHeight() - barH, copy.getWidth(), copy.getHeight(), bg);
+        Channels.Channel ch = Channels.nearest(freqMhz, 2.0);
+        String chTag = ch != null ? (" " + ch.name) : "";
+        c.drawText(utcStr + chTag + String.format(Locale.US, " %.0fMHz", freqMhz), 6, copy.getHeight() - 5, tx);
+
+        String name = String.format(Locale.US, "fpv_%s_%.0fMHz.png", fnFmt.format(new Date()), freqMhz);
         try {
-            if (Build.VERSION.SDK_INT >= 29) {
+            if (privateCaptureStore || Build.VERSION.SDK_INT < 29) {
+                File dir = privateCaptureStore
+                        ? new File(getFilesDir(), "captures")
+                        : new File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), "FPVViewer");
+                dir.mkdirs();
+                File f = new File(dir, name);
+                try (FileOutputStream fos = new FileOutputStream(f)) {
+                    copy.compress(Bitmap.CompressFormat.PNG, 100, fos);
+                }
+                try (FileWriter fw = new FileWriter(new File(f.getAbsolutePath() + ".json"))) {
+                    fw.write(String.format(Locale.US,
+                            "{\"file\":\"%s\",\"utc\":\"%s\",\"freq_mhz\":%.2f,\"channel\":\"%s\"}\n",
+                            name, utcStr, freqMhz, ch != null ? ch.name : ""));
+                }
+                log("Snapshot saved: " + f.getAbsolutePath());
+            } else {
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.Images.Media.DISPLAY_NAME, name);
                 cv.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
@@ -1244,15 +1828,7 @@ public class MainActivity extends Activity {
                 try (OutputStream os = cr.openOutputStream(uri)) {
                     copy.compress(Bitmap.CompressFormat.PNG, 100, os);
                 }
-                log("Saved snapshot to Pictures/FPVViewer/" + name);
-            } else {
-                File dir = new File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), "FPVViewer");
-                dir.mkdirs();
-                File f = new File(dir, name);
-                try (FileOutputStream fos = new FileOutputStream(f)) {
-                    copy.compress(Bitmap.CompressFormat.PNG, 100, fos);
-                }
-                log("Saved snapshot: " + f.getAbsolutePath());
+                log("Snapshot saved to Pictures/FPVViewer/" + name);
             }
             toast("Saved " + name);
         } catch (Exception e) {
@@ -1264,13 +1840,10 @@ public class MainActivity extends Activity {
     }
 
     private void log(String msg) {
-        String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
-        String line = "[" + ts + "] " + msg + "\n";
+        String line = sessionLogger.append(msg);
         ui.post(() -> {
             logBuf.append(line);
-            if (logBuf.length() > 6000) {
-                logBuf.delete(0, logBuf.length() - 4000);
-            }
+            if (logBuf.length() > 8000) logBuf.delete(0, logBuf.length() - 5000);
             tvLog.setText(logBuf.toString());
             svLog.post(() -> svLog.fullScroll(View.FOCUS_DOWN));
         });

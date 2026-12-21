@@ -496,6 +496,46 @@ public final class HackRfUsb {
         measuredMsps = 0.0;
     }
 
+    /**
+     * Synchronous burst capture for BandScanner (device must already be open and not streaming).
+     * Flushes initial tuning transient (~64 KB) then reads `numSamples * 2` bytes.
+     */
+    public synchronized int captureBurst(long freqHz, int sampleRateHz, int lnaDb, int vgaDb,
+                                         byte[] outBuf, int numSamples) {
+        ensureOpen();
+        if (streaming) {
+            throw new IllegalStateException("Cannot captureBurst while streaming RX");
+        }
+        setSampleRate(sampleRateHz);
+        setFrequency(freqHz);
+        setLnaGain(lnaDb);
+        setVgaGain(vgaDb);
+        setTransceiverMode(TRANSCEIVER_MODE_RECEIVE);
+        int wantBytes = Math.min(outBuf.length, numSamples * 2);
+        int gotTotal = 0;
+        try {
+            byte[] flush = new byte[65536];
+            connection.bulkTransfer(inEndpoint, flush, flush.length, 400);
+            byte[] chunk = new byte[65536];
+            long deadline = System.currentTimeMillis() + 1500;
+            while (gotTotal < wantBytes && System.currentTimeMillis() < deadline) {
+                int n = connection.bulkTransfer(inEndpoint, chunk,
+                        Math.min(chunk.length, wantBytes - gotTotal), 400);
+                if (n > 0) {
+                    System.arraycopy(chunk, 0, outBuf, gotTotal, n);
+                    gotTotal += n;
+                } else {
+                    break;
+                }
+            }
+        } finally {
+            try {
+                setTransceiverMode(TRANSCEIVER_MODE_OFF);
+            } catch (Exception ignored) {}
+        }
+        return gotTotal;
+    }
+
     private void ensureOpen() {
         if (connection == null || inEndpoint == null) {
             throw new IllegalStateException("HackRF is not open");

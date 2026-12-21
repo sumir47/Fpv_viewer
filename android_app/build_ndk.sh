@@ -16,7 +16,7 @@ BT="$SDK/build-tools/$BUILD_TOOLS_VER"
 ANDROID_JAR="$SDK/platforms/android-$PLATFORM_VER/android.jar"
 NDK="${ANDROID_NDK_HOME:-$SDK/ndk/$NDK_VER}"
 TOOLCHAIN="$NDK/build/cmake/android.toolchain.cmake"
-OUT_APK="${OUT_APK:-$REPO_ROOT/fpv-hackrf-kepyur.apk}"
+OUT_APK="${OUT_APK:-$REPO_ROOT/fpv-hackrf-kepyur-v2.0.apk}"
 
 echo "=== FPV HackRF + kepyur APK Builder ==="
 echo "SDK: $SDK"
