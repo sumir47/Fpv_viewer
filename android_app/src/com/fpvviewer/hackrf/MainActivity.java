@@ -85,6 +85,7 @@ public class MainActivity extends Activity {
     private static final int[] SAMPLE_RATES = {20_000_000, 16_000_000, 10_000_000};
     private static final String[] SAMPLE_RATE_LABELS = {"20 MSPS", "16 MSPS", "10 MSPS"};
     private static final String[] STD_LABELS = {"Auto", "PAL", "NTSC"};
+    private static final String[] ALERT_MODES = {"Vib Only", "Sound+Vib", "Silent"};
 
     private static final double TARGET_RMS_MIN = 12.0;
     private static final double TARGET_RMS_MAX = 60.0;
@@ -101,7 +102,9 @@ public class MainActivity extends Activity {
     private WifiDroneScanner wifiScanner;
     private LocationManager locationManager;
     private volatile boolean radarEnabled = false;
-    private volatile boolean radarMute = true;
+    private volatile int alertMode = 0; // 0=Vib Only, 1=Sound+Vib, 2=Silent
+    private volatile boolean patrolLoop = true;
+    private volatile boolean autoInterceptFpv = false;
     private volatile KepyurNative kepyurEngine = null;
     private SimSource simSource;
 
@@ -178,10 +181,12 @@ public class MainActivity extends Activity {
     private TextView tvTelemetry;
     private RssiGraphView rssiGraph;
     private DroneRadarView radarView;
+    private SpectrumView spectrumView;
     private TextView tvRadarTelemetry, tvRadarStatus, tvRadarAlert;
     private LinearLayout radarListBox;
     private Button btnRadarToggle;
-    private CheckBox cbRadarMute;
+    private Spinner spAlertMode;
+    private CheckBox cbPatrolLoop, cbAutoIntercept;
     private TextView tvScanStatus;
     private LinearLayout scanResultsBox;
     private TextView tvLog;
@@ -297,6 +302,7 @@ public class MainActivity extends Activity {
         droneTracker = new DroneTracker(detLog);
         initDroneScanners();
         loadPrefs();
+        droneTracker.loadFriendlyKeys(getSharedPreferences(PREFS, MODE_PRIVATE).getStringSet("friendly_keys", null));
         recorder = new VideoRecorder(this, privateCaptureStore);
         buildUi();
         applySavedUiSelections();
@@ -377,10 +383,13 @@ public class MainActivity extends Activity {
         ampEnabled = p.getBoolean("amp", false);
         nightMode = p.getBoolean("night_mode", false);
         privateCaptureStore = p.getBoolean("private_store", false);
+        alertMode = p.getInt("alert_mode", 0);
+        patrolLoop = p.getBoolean("patrol_loop", true);
+        autoInterceptFpv = p.getBoolean("auto_intercept", false);
     }
 
     private void savePrefs() {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+        SharedPreferences.Editor ed = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putLong("freq_bits", Double.doubleToLongBits(freqMhz))
                 .putInt("sample_rate", sampleRateHz)
                 .putString("std", stdSetting)
@@ -393,7 +402,13 @@ public class MainActivity extends Activity {
                 .putBoolean("amp", ampEnabled)
                 .putBoolean("night_mode", nightMode)
                 .putBoolean("private_store", privateCaptureStore)
-                .apply();
+                .putInt("alert_mode", alertMode)
+                .putBoolean("patrol_loop", patrolLoop)
+                .putBoolean("auto_intercept", autoInterceptFpv);
+        if (droneTracker != null) {
+            ed.putStringSet("friendly_keys", droneTracker.getFriendlyKeys());
+        }
+        ed.apply();
     }
 
     // --------------------------------------------------------- UI Builders
@@ -569,6 +584,21 @@ public class MainActivity extends Activity {
         tabBar.addView(tabRadar);
         tabBar.addView(tabScan);
         headerSection.addView(tabBar);
+
+        // Global alert banner visible across all tabs (tap to dismiss)
+        tvRadarAlert = new TextView(this);
+        tvRadarAlert.setVisibility(View.GONE);
+        tvRadarAlert.setTextColor(Color.WHITE);
+        tvRadarAlert.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tvRadarAlert.setTextSize(11.5f);
+        tvRadarAlert.setBackground(roundBg(Color.parseColor("#991B1B"), 6, Color.parseColor("#EF4444")));
+        tvRadarAlert.setPadding(dp(8), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams galp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        galp.setMargins(0, dp(4), 0, 0);
+        headerSection.addView(tvRadarAlert, galp);
+        tvRadarAlert.setOnClickListener(v -> tvRadarAlert.setVisibility(View.GONE));
+
         rootLayout.addView(headerSection);
 
         tabFpv.setOnClickListener(v -> switchTab(0));
@@ -753,9 +783,10 @@ public class MainActivity extends Activity {
 
         radarView = new DroneRadarView(this);
         LinearLayout.LayoutParams rvlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(220));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(235));
         rvlp.setMargins(0, 0, 0, dp(8));
         radarView.setLayoutParams(rvlp);
+        radarView.setOnClickListener(v -> radarView.cycleZoom());
         radarSection.addView(radarView);
 
         tvRadarTelemetry = new TextView(this);
@@ -785,7 +816,10 @@ public class MainActivity extends Activity {
         btnTestRid.setTextSize(11.5f);
         btnTestRid.setBackground(roundBg(Color.parseColor("#0284C7"), 6, 0));
         btnTestRid.setPadding(dp(8), dp(6), dp(8), dp(6));
-        cbRadarMute = makeCheckBox("Silent", radarMute, true);
+        spAlertMode = new Spinner(this);
+        spAlertMode.setAdapter(makeDarkAdapter(Arrays.asList(ALERT_MODES)));
+        spAlertMode.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
+        spAlertMode.setSelection(alertMode);
         Button btnClearRadar = new Button(this);
         btnClearRadar.setText("Clear");
         btnClearRadar.setAllCaps(false);
@@ -793,25 +827,13 @@ public class MainActivity extends Activity {
         btnClearRadar.setTextSize(11.5f);
         btnClearRadar.setBackground(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
         btnClearRadar.setPadding(dp(8), dp(6), dp(8), dp(6));
-        radarHdr.addView(btnRadarToggle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        radarHdr.addView(btnRadarToggle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
         LinearLayout.LayoutParams tdbp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tdbp.setMarginStart(dp(4));
         radarHdr.addView(btnTestRid, tdbp);
-        radarHdr.addView(cbRadarMute, tdbp);
+        radarHdr.addView(spAlertMode, tdbp);
         radarHdr.addView(btnClearRadar, tdbp);
         radarSection.addView(radarHdr);
-
-        tvRadarAlert = new TextView(this);
-        tvRadarAlert.setVisibility(View.GONE);
-        tvRadarAlert.setTextColor(Color.WHITE);
-        tvRadarAlert.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tvRadarAlert.setTextSize(11.5f);
-        tvRadarAlert.setBackground(roundBg(Color.parseColor("#991B1B"), 6, Color.parseColor("#EF4444")));
-        tvRadarAlert.setPadding(dp(8), dp(6), dp(8), dp(6));
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        alp.setMargins(0, dp(6), 0, 0);
-        radarSection.addView(tvRadarAlert, alp);
 
         tvRadarStatus = new TextView(this);
         tvRadarStatus.setText("Fieldwatch OFF (strict HackRF-only EMCON). Tap 'Start Fieldwatch' for BLE/Wi-Fi Remote ID + Signatures.");
@@ -827,14 +849,20 @@ public class MainActivity extends Activity {
 
         btnRadarToggle.setOnClickListener(v -> toggleDroneRadar());
         btnTestRid.setOnClickListener(v -> injectTestDrone());
-        cbRadarMute.setOnCheckedChangeListener((b, checked) -> radarMute = checked);
+        spAlertMode.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                alertMode = pos;
+                savePrefs();
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) {}
+        });
         btnClearRadar.setOnClickListener(v -> {
             droneTracker.clear();
             tvRadarAlert.setVisibility(View.GONE);
             refreshRadarUi();
         });
 
-        // Band Scanner card
+        // Band Scanner / Patrol Sweep card
         scanSection = new LinearLayout(this);
         scanSection.setOrientation(LinearLayout.VERTICAL);
         scanSection.setBackground(roundBg(Color.parseColor("#161B24"), 8, Color.parseColor("#263042")));
@@ -844,13 +872,20 @@ public class MainActivity extends Activity {
         slp.setMargins(0, dp(8), 0, 0);
         scanSection.setLayoutParams(slp);
 
+        spectrumView = new SpectrumView(this);
+        LinearLayout.LayoutParams spvlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(145));
+        spvlp.setMargins(0, 0, 0, dp(8));
+        spectrumView.setLayoutParams(spvlp);
+        scanSection.addView(spectrumView);
+
         LinearLayout scanRow = new LinearLayout(this);
         scanRow.setOrientation(LinearLayout.HORIZONTAL);
         spScanPreset = new Spinner(this);
         spScanPreset.setAdapter(makeDarkAdapter(Channels.SCAN_PRESETS));
         spScanPreset.setPopupBackgroundDrawable(roundBg(Color.parseColor("#1E2430"), 6, Color.parseColor("#334155")));
         btnScan = new Button(this);
-        btnScan.setText("Scan Band");
+        btnScan.setText("Start Patrol");
         btnScan.setAllCaps(false);
         btnScan.setTextColor(Color.WHITE);
         btnScan.setBackground(roundBg(Color.parseColor("#0284C7"), 6, 0));
@@ -859,6 +894,17 @@ public class MainActivity extends Activity {
         scbp.setMarginStart(dp(6));
         scanRow.addView(btnScan, scbp);
         scanSection.addView(scanRow);
+
+        LinearLayout patrolOptRow = new LinearLayout(this);
+        patrolOptRow.setOrientation(LinearLayout.HORIZONTAL);
+        cbPatrolLoop = makeCheckBox("Continuous Patrol", patrolLoop, true);
+        cbAutoIntercept = makeCheckBox("Auto-Intercept FPV + REC", autoInterceptFpv, true);
+        patrolOptRow.addView(cbPatrolLoop, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        patrolOptRow.addView(cbAutoIntercept, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+        scanSection.addView(patrolOptRow);
+
+        cbPatrolLoop.setOnCheckedChangeListener((b, c) -> { patrolLoop = c; savePrefs(); });
+        cbAutoIntercept.setOnCheckedChangeListener((b, c) -> { autoInterceptFpv = c; savePrefs(); });
 
         tvScanStatus = new TextView(this);
         tvScanStatus.setText("Band scanner idle (sweeps & verifies analog FPV locks).");
@@ -1092,15 +1138,28 @@ public class MainActivity extends Activity {
         System.arraycopy(msg1, 0, pack, 30, 25);
         System.arraycopy(msg4, 0, pack, 55, 25);
 
-        OpenDroneIdParser.Decoded dec = OpenDroneIdParser.parseBleServiceData(pack);
         droneTracker.setPhoneLocation(28.6135, 77.2088);
         long now = System.currentTimeMillis();
-        List<DroneTracker.AlertEvent> e1 = droneTracker.onRemoteId(true, "60:60:1F:DE:AD:01", "DJI-TEST", 2400, -58, dec, now);
-        List<DroneTracker.AlertEvent> e2 = droneTracker.onHackRfHit(5806.0, 14.0, 19.2, true, "PAL", true, now);
+        // Inject 4 trajectory points so the flight path trail + Pilot link line render visibly!
+        int[][] trailPts = {
+                {286175000, 772135000}, {286162000, 772118000},
+                {286150000, 772102000}, {286139000, 772090000}
+        };
+        List<DroneTracker.AlertEvent> e1 = null;
+        for (int i = 0; i < trailPts.length; i++) {
+            bb1.putInt(5, trailPts[i][0]);
+            bb1.putInt(9, trailPts[i][1]);
+            System.arraycopy(msg1, 0, pack, 30, 25);
+            OpenDroneIdParser.Decoded dec = OpenDroneIdParser.parseBleServiceData(pack);
+            e1 = droneTracker.onRemoteId(true, "60:60:1F:DE:AD:01", "DJI-TEST", 2400, -58, dec, now + i * 500L);
+        }
+        List<DroneTracker.AlertEvent> e2 = droneTracker.onHackRfHit(5806.0, 14.0, 19.2, true, "PAL", true, "ANALOG PAL", now);
+        droneTracker.onHackRfHit(2437.0, 15.0, 16.5, false, null, false, "DIGITAL FPV / OCUSYNC?", now);
+        droneTracker.onHackRfHit(915.0, 2.0, 14.0, false, null, false, "900M ELRS/CRSF", now);
         refreshRadarUi();
-        if (!e1.isEmpty()) handleDroneAlerts(e1);
+        if (e1 != null && !e1.isEmpty()) handleDroneAlerts(e1);
         else if (!e2.isEmpty()) handleDroneAlerts(e2);
-        log("Injected simulated DJI Remote ID + 5806 MHz Analog FPV contact into Fieldwatch.");
+        log("Injected simulated DJI Remote ID (trail + Pilot), 5806M Analog FPV, 2.4G OcuSync, & 915M ELRS.");
     }
 
     private void applySavedUiSelections() {
@@ -1142,6 +1201,7 @@ public class MainActivity extends Activity {
         scanSection.setBackground(roundBg(card, 8, border));
         rssiGraph.setNightMode(nightMode);
         if (radarView != null) radarView.setNightMode(nightMode);
+        if (spectrumView != null) spectrumView.setNightMode(nightMode);
         btnNight.setText(nightMode ? "DAY" : "NVG");
         switchTab(activeTab);
     }
@@ -1405,23 +1465,27 @@ public class MainActivity extends Activity {
         tvRadarAlert.setVisibility(View.VISIBLE);
         log("ALERT [" + top.kind + "] " + top.message);
 
-        // Vibrate (always) + optional audible beep (when Silent unchecked)
-        try {
-            Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-            if (vib != null && vib.hasVibrator()) {
-                if (Build.VERSION.SDK_INT >= 26) {
-                    vib.vibrate(VibrationEffect.createOneShot(250, VibrationEffect.DEFAULT_AMPLITUDE));
-                } else {
-                    vib.vibrate(250);
-                }
-            }
-        } catch (Exception ignored) {}
-
-        if (!radarMute) {
+        // Alert profile: 0=Vib Only, 1=Sound+Vib, 2=Silent
+        if (alertMode == 0 || alertMode == 1) {
             try {
-                ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_ALARM, 80);
-                tg.startTone("EMERGENCY".equals(top.kind) ? ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK
-                        : ToneGenerator.TONE_PROP_BEEP2, 300);
+                Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                if (vib != null && vib.hasVibrator()) {
+                    long dur = "EMERGENCY".equals(top.kind) ? 600 : 250;
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        vib.vibrate(VibrationEffect.createOneShot(dur, VibrationEffect.DEFAULT_AMPLITUDE));
+                    } else {
+                        vib.vibrate(dur);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        if (alertMode == 1) {
+            try {
+                ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_ALARM, 85);
+                int tone = "EMERGENCY".equals(top.kind) ? ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK
+                        : ("ANALOG".equals(top.kind) ? ToneGenerator.TONE_PROP_ACK : ToneGenerator.TONE_PROP_BEEP2);
+                tg.startTone(tone, 350);
             } catch (Exception ignored) {}
         }
     }
@@ -1429,7 +1493,9 @@ public class MainActivity extends Activity {
     private void refreshRadarUi() {
         if (radarListBox == null) return;
         List<DroneTracker.Contact> list = droneTracker.snapshot(System.currentTimeMillis());
-        if (radarView != null) radarView.setContacts(list);
+        if (radarView != null) {
+            radarView.setContacts(list, droneTracker.getPhoneLat(), droneTracker.getPhoneLon());
+        }
         if (tabRadar != null) tabRadar.setText("Fieldwatch (" + list.size() + ")");
         radarListBox.removeAllViews();
         if (list.isEmpty()) {
@@ -1516,6 +1582,12 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Drone Contact Telemetry")
                 .setMessage(sb.toString())
+                .setNeutralButton(c.friendly ? "Unmark Friendly" : "Mark Friendly", (d, w) -> {
+                    droneTracker.setFriendly(c.key, !c.friendly);
+                    savePrefs();
+                    refreshRadarUi();
+                    log((c.friendly ? "Whitelisted friendly: " : "Removed friendly: ") + c.displayTitle());
+                })
                 .setPositiveButton("Close", null)
                 .show();
     }
@@ -1548,23 +1620,57 @@ public class MainActivity extends Activity {
         log("Starting band scan: " + preset.label + (simMode ? " (simulator)" : ""));
 
         activeScanner = new BandScanner();
+        final boolean loopMode = patrolLoop;
         new Thread(() -> {
             try {
                 if (!simMode) hackRf.open(dev);
-                activeScanner.run(hackRf, preset, simMode, new BandScanner.Callback() {
+                activeScanner.run(hackRf, preset, simMode, loopMode, new BandScanner.Callback() {
                     @Override public void onProgress(String msg, int step, int total) {
                         ui.post(() -> tvScanStatus.setText(msg));
+                    }
+
+                    @Override public void onSpectrum(String bandLabel, double startMhz, double endMhz,
+                                                     float[] dbs, float floorDb) {
+                        ui.post(() -> {
+                            if (spectrumView != null) {
+                                spectrumView.pushSpectrum(bandLabel, startMhz, endMhz, dbs, floorDb);
+                            }
+                        });
                     }
 
                     @Override public void onHit(BandScanner.Hit hit) {
                         List<DroneTracker.AlertEvent> evs = droneTracker.onHackRfHit(
                                 hit.tuneMhz, hit.bwMhz, hit.overDb, hit.analog, hit.standard,
-                                hit.colour, System.currentTimeMillis());
+                                hit.colour, hit.rfClass, System.currentTimeMillis());
                         ui.post(() -> {
                             addScanHitRow(hit);
                             refreshRadarUi();
                             handleDroneAlerts(evs);
                         });
+                        // Auto-Intercept FPV: immediately stop patrol, switch to FPV Video, tune, and start DVR!
+                        if (hit.analog && autoInterceptFpv && !droneTracker.isFriendly("ANALOG:" + Math.round(hit.tuneMhz))) {
+                            activeScanner.cancel();
+                            ui.postDelayed(() -> {
+                                log("AUTO-INTERCEPT: locking onto " + Math.round(hit.tuneMhz) + " MHz + starting DVR!");
+                                switchTab(0);
+                                etFreq.setText(String.format(Locale.US, "%.0f", hit.tuneMhz));
+                                applyFrequency(hit.tuneMhz);
+                                if (hackRf.findDevice() != null) onStartHackRfClicked();
+                                else startSim();
+                                ui.postDelayed(() -> {
+                                    if (!recorder.isActive() && !"idle".equals(mode)) toggleRecording();
+                                }, 900);
+                            }, 350);
+                        }
+                    }
+
+                    @Override public void onPassComplete(int passNum, List<BandScanner.Hit> hits) {
+                        if (loopMode) {
+                            ui.post(() -> {
+                                scanResultsBox.removeAllViews();
+                                for (BandScanner.Hit h : hits) addScanHitRow(h);
+                            });
+                        }
                     }
 
                     @Override public void onComplete(List<BandScanner.Hit> hits) {
@@ -1575,11 +1681,11 @@ public class MainActivity extends Activity {
                         final int tot = hits.size();
                         ui.post(() -> {
                             mode = "idle";
-                            btnScan.setText("Scan Band");
+                            btnScan.setText("Start Patrol");
                             btnStartRf.setEnabled(true);
                             btnStartSim.setEnabled(true);
-                            tvScanStatus.setText("Scan complete: " + ac + " analog FPV signal(s) / " + tot + " peak(s). Tap a hit to watch.");
-                            log("Scan complete: " + ac + " analog / " + tot + " peaks.");
+                            tvScanStatus.setText("Patrol stopped: " + ac + " analog FPV / " + tot + " RF peak(s). Tap any hit.");
+                            log("Patrol complete: " + ac + " analog / " + tot + " peaks.");
                             updateDeviceBanner();
                         });
                     }
@@ -1588,7 +1694,7 @@ public class MainActivity extends Activity {
                         if (!simMode) hackRf.close();
                         ui.post(() -> {
                             mode = "idle";
-                            btnScan.setText("Scan Band");
+                            btnScan.setText("Start Patrol");
                             btnStartRf.setEnabled(true);
                             btnStartSim.setEnabled(true);
                             tvScanStatus.setText("Scan error: " + error);
@@ -1600,7 +1706,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 ui.post(() -> {
                     mode = "idle";
-                    btnScan.setText("Scan Band");
+                    btnScan.setText("Start Patrol");
                     btnStartRf.setEnabled(true);
                     btnStartSim.setEnabled(true);
                     tvScanStatus.setText("Scan failed: " + e.getMessage());
