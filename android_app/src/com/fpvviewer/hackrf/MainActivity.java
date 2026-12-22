@@ -532,7 +532,7 @@ public class MainActivity extends Activity {
         headerSection.setOrientation(LinearLayout.VERTICAL);
 
         tvTitle = new TextView(this);
-        tvTitle.setText("FPV HackRF v2.0 (" + (KepyurNative.AVAILABLE ? "kepyur C++" : "Java") + ")");
+        tvTitle.setText("Drone Detector v2.0 FlySpark (" + (KepyurNative.AVAILABLE ? "kepyur C++" : "Java") + ")");
         tvTitle.setTextColor(Color.WHITE);
         tvTitle.setTextSize(17);
         tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -577,9 +577,9 @@ public class MainActivity extends Activity {
         tabBar = new LinearLayout(this);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setPadding(0, dp(8), 0, dp(2));
-        tabFpv = makeButton("FPV Video", Color.parseColor("#1D4ED8"));
-        tabRadar = makeButton("Fieldwatch (0)", Color.parseColor("#1E293B"));
-        tabScan = makeButton("Band Scan", Color.parseColor("#1E293B"));
+        tabFpv = makeButton("FPV Video", Color.parseColor("#1E293B"));
+        tabRadar = makeButton("Radar (0)", Color.parseColor("#1D4ED8"));
+        tabScan = makeButton("100M-6G Patrol", Color.parseColor("#1E293B"));
         tabBar.addView(tabFpv);
         tabBar.addView(tabRadar);
         tabBar.addView(tabScan);
@@ -1097,7 +1097,7 @@ public class MainActivity extends Activity {
         btnRec.setOnClickListener(v -> toggleRecording());
         btnSnapshot.setOnClickListener(v -> saveSnapshot());
         btnScan.setOnClickListener(v -> toggleScan());
-        switchTab(0);
+        switchTab(1); // Launch directly into Radar view so v2.0 FlySpark features are immediately visible!
     }
 
     private void switchTab(int idx) {
@@ -1496,7 +1496,7 @@ public class MainActivity extends Activity {
         if (radarView != null) {
             radarView.setContacts(list, droneTracker.getPhoneLat(), droneTracker.getPhoneLon());
         }
-        if (tabRadar != null) tabRadar.setText("Fieldwatch (" + list.size() + ")");
+        if (tabRadar != null) tabRadar.setText("Radar (" + list.size() + ")");
         radarListBox.removeAllViews();
         if (list.isEmpty()) {
             if (radarEnabled) {
